@@ -35,7 +35,10 @@ class FakeUi:
     def status(self, *a):
         pass
 
-    progress = transcript_saved = file_saved = status
+    transcript_saved = file_saved = status
+
+    def progress(self, fraction, detail):
+        self.progresses = getattr(self, "progresses", []) + [(fraction, detail)]
 
     def lyrics_candidate(self, item):
         self.songs = getattr(self, "songs", []) + [item]
@@ -67,8 +70,9 @@ def fake_youtube(folder, subtitles=None, categories=None):
 
         def process_ie_result(self, info, download=True):
             name = self.options["outtmpl"].replace("%(ext)s", "m4a")
-            if "%(title)s" in name:
-                name = os.path.join(folder, "Teste.mp4")
+            if "%(title)s" in name:  # ex.: "%(title)s (0m10s-0m20s).%(ext)s" com excerto
+                name = os.path.join(folder, os.path.basename(
+                    self.options["outtmpl"]).replace("%(title)s", "Teste").replace("%(ext)s", "mp4"))
             with open(name, "w") as f:
                 f.write("vídeo")
 
@@ -122,9 +126,11 @@ class PlaylistSkip(unittest.TestCase):
 
 class LocalTranscript(unittest.TestCase):
     def fake_transcribe(self, media, srt_path, language=None, on_progress=None, should_stop=None,
-                        music=False):
+                        music=False, on_stage=None):
         self.heard = media
-        on_progress(0.5)
+        on_stage("A ler o áudio…")
+        on_progress(0.0, 0, 120)
+        on_progress(0.5, 60, 120)
         with open(srt_path, "w", encoding="utf-8") as f:
             f.write("1\n00:00:00,000 --> 00:00:02,000\nolá do whisper\n")
         return "pt"
@@ -144,6 +150,15 @@ class LocalTranscript(unittest.TestCase):
         with open(os.path.join(folder, "Teste.pt.txt"), encoding="utf-8") as f:
             self.assertEqual(f.read().strip(), "olá do whisper")
         self.assertTrue(self.heard.endswith("Teste.mp4"))  # ouviu o vídeo descarregado
+        # o progresso diz até onde já ouviu
+        self.assertIn("1:00 de 2:00", [d.get("position") for _f, d in ui.progresses if d])
+
+    def test_com_excerto_ouve_so_o_pedaco(self):
+        with mock.patch.object(downloader, "has_ffmpeg", return_value=True):
+            folder, ui = self.run_job(transcript_on=True, whisper=True, excerpt=(10, 20))
+        self.assertTrue(self.heard.endswith("Teste (0m10s-0m20s).mp4"))  # não o vídeo inteiro
+        self.assertTrue(os.path.exists(os.path.join(folder, "Teste (0m10s-0m20s).pt.srt")))
+        self.assertTrue(any("o excerto vai ser transcrito no PC" in l for l in ui.lines))
 
     def test_so_transcricao_apaga_o_audio(self):
         folder, ui = self.run_job(transcript_on=True, only_transcript=True, whisper=True)
@@ -291,6 +306,15 @@ class ExcerptPerLink(unittest.TestCase):
             job._run()
         paths = [os.path.basename(p) for _t, _u, p in ui.history]
         self.assertEqual(paths, ["Teste (0m10s-0m20s).mp4", "Teste.mp4", "Teste (0m30s-0m45s).mp4"])
+
+
+class SiteName(unittest.TestCase):
+    def test_nome_do_site(self):
+        self.assertEqual(downloader.site_name({"extractor_key": "Youtube"}), "YouTube")
+        self.assertEqual(downloader.site_name({"extractor_key": "TwitchVod"}), "Twitch")
+        self.assertEqual(downloader.site_name({"extractor_key": "Odysee",
+                                               "webpage_url_domain": "odysee.com"}), "odysee.com")
+        self.assertEqual(downloader.site_name({}), "site")
 
 
 class RangeSliderMath(unittest.TestCase):

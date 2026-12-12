@@ -962,7 +962,8 @@ class App(ctk.CTk):
                 head = detail["kind"].capitalize()
                 if fraction is not None:
                     head += f" {fraction * 100:.0f}%"
-                parts = [head, _format_speed(detail["speed"]), _format_eta(detail["eta"])]
+                parts = [head, detail.get("position"),  # "6:48 de 20:01" (transcrição no PC)
+                         _format_speed(detail["speed"]), _format_eta(detail["eta"])]
                 self.detail_label.configure(text="  ·  ".join(p for p in parts if p))
             else:
                 self.detail_label.configure(text="")

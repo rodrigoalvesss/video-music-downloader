@@ -212,6 +212,21 @@ def _youtube_dl(options):
 # Tradução de erros para português
 # --------------------------------------------------------------------------
 
+# Nome bonito dos sites mais comuns (o yt-dlp chama-lhes "Youtube", "TwitchVod"…).
+SITE_NAMES = {"youtube": "YouTube", "twitch": "Twitch", "vimeo": "Vimeo", "tiktok": "TikTok",
+              "instagram": "Instagram", "facebook": "Facebook", "twitter": "X",
+              "dailymotion": "Dailymotion", "soundcloud": "SoundCloud", "reddit": "Reddit"}
+
+
+def site_name(info):
+    """De que site vem o vídeo (para as mensagens): "YouTube", "Twitch", "vimeo.com"…"""
+    key = (info.get("extractor_key") or info.get("extractor") or "").lower()
+    for prefix, name in SITE_NAMES.items():
+        if key.startswith(prefix):
+            return name
+    return info.get("webpage_url_domain") or "site"
+
+
 def translate_error(exc):
     """Converte um erro do yt-dlp numa mensagem clara em português."""
     if isinstance(exc, FriendlyError):
@@ -222,11 +237,11 @@ def translate_error(exc):
     if "private video" in msg:
         return "Este vídeo é privado. Só o dono (ou quem ele autorizar) o pode ver."
     if "confirm your age" in msg or "age-restricted" in msg:
-        return "Este vídeo tem restrição de idade e exige início de sessão no YouTube."
+        return "Este vídeo tem restrição de idade e exige início de sessão no site."
     if "not a bot" in msg:
         return "O YouTube pediu verificação anti-robô. Tenta mais tarde."
     if "http error 429" in msg or "too many requests" in msg:
-        return "O YouTube recusou temporariamente (demasiados pedidos). Tenta mais tarde."
+        return "O site recusou temporariamente (demasiados pedidos). Tenta mais tarde."
     if "requested format is not available" in msg:
         return "O formato pedido não está disponível. Escolhe outra qualidade."
     if "ffmpeg" in msg and ("not found" in msg or "not installed" in msg):
@@ -645,7 +660,8 @@ class DownloadJob:
             raise FriendlyError("Para descarregar só um excerto é preciso o ffmpeg, que não foi encontrado.")
         if self.excerpt:
             self.ui.log(f"{prefix}✂ Excerto {excerpt_label(self.excerpt)}: sem janela Letra nem "
-                        "legendas dentro do vídeo; as transcrições são do vídeo inteiro.")
+                        "legendas dentro do vídeo. As legendas do site são do vídeo inteiro; "
+                        "a transcrição no PC é só do excerto.")
         self._last_txt = None
 
         self._phase = "info"
@@ -682,7 +698,8 @@ class DownloadJob:
             self.ui.log(f"{prefix}🎵 Música detetada ({reason}): «{title}»")
 
         track = None
-        use_whisper = False  # transcrever no PC (vídeo sem legendas no YouTube)
+        use_whisper = False  # transcrever no PC (vídeo sem legendas no site)
+        site = site_name(info)  # "YouTube", "Twitch"… (para as mensagens)
         if self.want_transcript:
             track = transcript.choose_track(info, self.language)
             langs = transcript.available_languages(info)
@@ -696,13 +713,13 @@ class DownloadJob:
                 else:
                     note = ("em «Só transcrição» não há janela Letra; usa «Vídeo» ou "
                             "«Vídeo + transcrição» para procurar a letra.")
-                self.ui.log(f"{prefix}Sem legendas no YouTube. Como é uma música, {note}")
+                self.ui.log(f"{prefix}Sem legendas no {site}. Como é uma música, {note}")
             elif not track and self.whisper:
                 use_whisper = True
-                self.ui.log(f"{prefix}«{title}» não tem legendas no YouTube: "
-                            "vai ser transcrito no PC.")
+                what = "o excerto vai ser transcrito" if self.excerpt else "vai ser transcrito"
+                self.ui.log(f"{prefix}«{title}» não tem legendas no {site}: {what} no PC.")
             elif not track:
-                self.ui.log(f"{prefix}⚠ «{title}» não tem legendas no YouTube (nem automáticas). "
+                self.ui.log(f"{prefix}⚠ «{title}» não tem legendas no {site} (nem automáticas). "
                             "Para o transcrever no PC, instala o faster-whisper.")
 
         transcript_files = [f"{base}.{track['key']}.srt", f"{base}.{track['key']}.txt"] if track else []
@@ -733,7 +750,11 @@ class DownloadJob:
 
         if do_video:
             self._phase = "video"
-            self.ui.status(f"{prefix}A descarregar «{title}»…")
+            if self.excerpt:  # o ffmpeg descarrega e corta, mas não diz quanto falta
+                self.ui.status(f"{prefix}A descarregar e cortar o excerto de «{title}»… "
+                               "(sem percentagem; num excerto longo pode demorar uns minutos)")
+            else:
+                self.ui.status(f"{prefix}A descarregar «{title}»…")
             with _youtube_dl(self._video_options(overwrite)) as ydl:
                 ydl.process_ie_result(info, download=True)
             self.ui.log(f"{prefix}✓ {os.path.basename(media)}")
@@ -753,7 +774,10 @@ class DownloadJob:
         if track:
             transcript_ok = self._download_transcript(info, track, base, overwrite, prefix)
         elif use_whisper:
-            transcript_ok = self._transcribe_locally(info, base, prefix)
+            # Com excerto, ouve-se só o pedaço cortado (muito mais rápido, e os tempos batem
+            # certo com ele); a transcrição fica com o mesmo nome: "Título (5h16m19s-…).pt.srt".
+            out_base = os.path.splitext(media)[0] if self.excerpt and media else base
+            transcript_ok = self._transcribe_locally(info, out_base, prefix)
 
         saved = media if do_video else (self._last_txt if transcript_ok else None)
         if saved:
@@ -782,8 +806,8 @@ class DownloadJob:
 
     def _audio_for_whisper(self, info, base):
         """Ficheiro de áudio/vídeo para o Whisper ouvir. Devolve (caminho, temporário?)."""
-        # Com excerto, o ficheiro só tem um pedaço: ouve-se o áudio do vídeo inteiro.
-        if self._current_media and os.path.exists(self._current_media) and not self.excerpt:
+        # O vídeo/MP3 já descarregado (com excerto, só o pedaço cortado).
+        if self._current_media and os.path.exists(self._current_media):
             return self._current_media, False
         # "Só transcrição": descarrega só o áudio, para uma pasta temporária.
         self._phase = "video"
@@ -816,20 +840,28 @@ class DownloadJob:
         temp_srt = base + ".whisper.tmp.srt"
         lang = None if self.language == transcript.AUTO else self.language.split("-")[0]
         self._phase = "local"
-        self.ui.status(f"{prefix}A carregar o modelo de voz…")
-        self.ui.progress(None, None)
+        self.ui.progress(None, None)  # barra a andar, sem número, até começar a escrever
         start = time.time()
+        writing_since = []  # quando começou a escrever (para o tempo em falta)
 
-        def on_progress(fraction):
-            elapsed = time.time() - start
+        def on_stage(text):  # antes de começar: ler o áudio, carregar o modelo…
+            self.ui.status(f"{prefix}Transcrição no PC: {text[0].lower()}{text[1:]}")
+
+        def on_progress(fraction, position=None, total=None):
+            if not writing_since:
+                writing_since.append(time.time())
+            elapsed = time.time() - writing_since[0]
             eta = elapsed * (1 - fraction) / fraction if fraction > 0.02 else None
             self.ui.status(f"{prefix}A transcrever no PC (pode demorar uns minutos)…")
-            self.ui.progress(fraction, {"kind": "transcrição no PC", "speed": None, "eta": eta})
+            detail = {"kind": "transcrição no PC", "speed": None, "eta": eta}
+            if total:  # "6:48 de 20:01": até onde já ouviu
+                detail["position"] = f"{format_time(position)} de {format_time(total)}"
+            self.ui.progress(fraction, detail)
 
         try:
             music = is_music(info)
             detected = local.transcribe(audio, temp_srt, lang, on_progress, self._cancel.is_set,
-                                        music=music)
+                                        music=music, on_stage=on_stage)
         except InterruptedError:
             raise Cancelled()
         except Exception as e:

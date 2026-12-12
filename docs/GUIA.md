@@ -43,7 +43,8 @@ e os vídeos descarregam-se inteiros.
 - O corte é certo ao segundo, mas o vídeo tem de ser convertido, por isso demora mais. Precisa do
   ffmpeg.
 - Com excerto não abre a janela Letra nem se põem legendas dentro do vídeo (os tempos não batiam
-  certo). As transcrições são do vídeo inteiro.
+  certo). As legendas descarregadas do site são do vídeo inteiro; a transcrição no PC (vídeos sem
+  legendas) é só do excerto e fica com o mesmo nome do vídeo cortado.
 - O excerto não fica guardado: volta ao vídeo inteiro quando mudas de link e ao fechar a app.
   Enquanto estiver preenchido, aparece no título de «Mais opções».
 
@@ -90,10 +91,15 @@ Nas músicas não, porque a letra é muito melhor do que transcrever o canto.
 
 ### Transcrição no PC
 
-Quando um vídeo não tem legendas no YouTube (comum em vídeos pequenos), a app ouve o áudio e
-transcreve-o no teu PC com o [faster-whisper](https://github.com/SYSTRAN/faster-whisper).
+Quando um vídeo não tem legendas no site (comum em vídeos pequenos do YouTube e nas VODs da
+Twitch), a app ouve o áudio e transcreve-o no teu PC com o
+[faster-whisper](https://github.com/SYSTRAN/faster-whisper).
 
-- Corre no processador: conta com 1 a 5 minutos por cada 10 minutos de vídeo.
+- Corre no processador: conta com 1 a 5 minutos por cada 10 minutos de vídeo. Com excerto, só
+  ouve o pedaço cortado.
+- A linha de estado diz o que está a fazer (ler o áudio, carregar o modelo, procurar as partes
+  com voz) e depois a barra mostra a percentagem, até onde já ouviu («6:48 de 20:01») e o tempo
+  em falta.
 - O modelo de voz («small», ~460 MB) é descarregado só da primeira vez, depois de confirmares, e
   fica em `%USERPROFILE%\.cache\huggingface`.
 - O modelo é a constante `MODEL` no topo de `app\transcricao_local.py` (`base` é mais rápido,

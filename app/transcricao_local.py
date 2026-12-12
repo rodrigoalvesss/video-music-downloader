@@ -1,4 +1,4 @@
-"""Transcrição no PC (faster-whisper), para vídeos que não têm legendas no YouTube.
+"""Transcrição no PC (faster-whisper), para vídeos que não têm legendas no site.
 
 Corre no processador, sem internet e sem custos. O modelo de voz ("small", ~460 MB)
 fica na pasta de cache da Hugging Face (%USERPROFILE%\\.cache\\huggingface) e só é
@@ -66,22 +66,30 @@ def _stamp(seconds):
 
 
 def transcribe(media_path, srt_path, language=None, on_progress=None, should_stop=None,
-               music=False):
+               music=False, on_stage=None):
     """Ouve o áudio de `media_path` e grava as legendas em `srt_path`.
 
     language: código como "pt" ou None (deteta sozinho).
     music: True para vídeos de música (ver as opções em baixo).
-    on_progress(fração): chamada à medida que avança.
+    on_progress(fração, posição, total): chamada à medida que avança (posição e
+        total em segundos de áudio); a primeira vez com 0, quando começa a escrever.
+    on_stage(texto): diz o que está a fazer antes disso ("A ler o áudio…").
     should_stop(): se devolver True, lança InterruptedError (botão Cancelar).
     Devolve o código do idioma falado (ex.: "en").
     """
+    stage = on_stage or (lambda _text: None)
+    stage("A ler o áudio…")
     audio = _load_audio(media_path)
+    stage("A carregar o modelo de voz…")
     model = _load_model()
+    stage("A procurar as partes com voz e o idioma…")
     # vad_filter: salta silêncios e música sem voz (menos texto inventado). Mas
     # também salta o canto, por isso fica desligado nas músicas; nelas também não
     # se usa o texto anterior como contexto (o Whisper repetia os refrões).
     segments, info = model.transcribe(audio, language=language, vad_filter=not music,
                                       condition_on_previous_text=not music)
+    if on_progress and info.duration:
+        on_progress(0.0, 0, info.duration)
     blocks = []
     for segment in segments:  # os segmentos vão sendo calculados um a um
         if should_stop and should_stop():
@@ -91,7 +99,8 @@ def transcribe(media_path, srt_path, language=None, on_progress=None, should_sto
             blocks.append(f"{len(blocks) + 1}\n{_stamp(segment.start)} --> "
                           f"{_stamp(segment.end)}\n{text}\n")
         if on_progress and info.duration:
-            on_progress(min(segment.end / info.duration, 1.0))
+            position = min(segment.end, info.duration)
+            on_progress(position / info.duration, position, info.duration)
     with open(srt_path, "w", encoding="utf-8") as f:
         f.write("\n".join(blocks))
     return info.language

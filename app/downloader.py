@@ -233,8 +233,46 @@ def translate_error(exc):
 # Atualização do yt-dlp
 # --------------------------------------------------------------------------
 
+PYPI_URL = "https://pypi.org/pypi/yt-dlp/json"  # o site de onde o pip descarrega o yt-dlp
+_installed_now = None  # versão instalada nesta sessão (só conta depois de reabrir a app)
+
+
+def _version_tuple(text):
+    """"2026.12.06" e "2026.12.6" -> (2026, 12, 6), para comparar números e não texto."""
+    numbers = []
+    for part in text.split("."):
+        if not part.isdigit():
+            break
+        numbers.append(int(part))
+    return tuple(numbers)
+
+
+def latest_ytdlp_version():
+    """Pergunta ao PyPI qual é a versão mais recente. Devolve None se não responder.
+    (O pedido não leva dados do utilizador.)"""
+    import json
+    import urllib.request
+    try:
+        request = urllib.request.Request(PYPI_URL, headers={"User-Agent": lyrics.USER_AGENT})
+        with urllib.request.urlopen(request, timeout=10) as response:
+            return json.load(response)["info"]["version"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
 def update_ytdlp():
-    """Atualiza o yt-dlp com o pip. Devolve (sucesso, mensagem)."""
+    """Atualiza o yt-dlp com o pip, se houver versão nova. Devolve (sucesso, mensagem).
+
+    Primeiro compara a versão em uso com a do PyPI: assim sabe dizer "já tens a
+    mais recente" sem descarregar nada. (No .exe não dá para confiar na resposta
+    do pip: com --target, ele instala sempre de novo e diz sempre que instalou.)
+    """
+    global _installed_now
+    current = _installed_now or ytdlp_version()
+    latest = latest_ytdlp_version()
+    if latest and _version_tuple(current) >= _version_tuple(latest):
+        return True, f"Já tens a versão mais recente do yt-dlp ({current})."
+
     if getattr(sys, "frozen", False):
         # No .exe, sys.executable é o próprio .exe: usamos o Python do PATH e
         # instalamos numa pasta ao lado do .exe, que tem prioridade no arranque.
@@ -255,6 +293,11 @@ def update_ytdlp():
     if result.returncode != 0:
         last = (result.stderr or result.stdout).strip().splitlines()[-1:] or ["?"]
         return False, f"A atualização falhou:\n{last[0]}"
+    if latest:
+        _installed_now = latest
+        return True, (f"yt-dlp atualizado de {current} para {latest}.\n"
+                      "Fecha e volta a abrir a app para usar a versão nova.")
+    # O PyPI não respondeu: fica a resposta do pip.
     if "Successfully installed" in result.stdout:
         return True, "yt-dlp atualizado. Fecha e volta a abrir a app para usar a versão nova."
     return True, "Já tens a versão mais recente do yt-dlp."

@@ -323,6 +323,39 @@ class AutoPaste(unittest.TestCase):
         self.assertEqual(youtube_links(None), [])
 
 
+class UpdateYtdlp(unittest.TestCase):
+    """Botão "Atualizar yt-dlp" (sem internet: o PyPI e o pip são falsos)."""
+
+    def run_update(self, current, latest, pip_output="Successfully installed yt-dlp"):
+        pip = mock.Mock(return_value=mock.Mock(returncode=0, stdout=pip_output, stderr=""))
+        with mock.patch.object(downloader, "_installed_now", None), \
+             mock.patch.object(downloader, "ytdlp_version", return_value=current), \
+             mock.patch.object(downloader, "latest_ytdlp_version", return_value=latest), \
+             mock.patch.object(downloader.subprocess, "run", pip):
+            ok, message = downloader.update_ytdlp()
+        return ok, message, pip
+
+    def test_versoes_comparadas_como_numeros(self):
+        self.assertEqual(downloader._version_tuple("2026.12.06"), downloader._version_tuple("2026.12.6"))
+        self.assertGreater(downloader._version_tuple("2026.12.10"), downloader._version_tuple("2026.12.9"))
+
+    def test_ja_tem_a_mais_recente(self):
+        ok, message, pip = self.run_update("2026.12.06", "2026.12.6")
+        self.assertTrue(ok)
+        self.assertIn("Já tens a versão mais recente do yt-dlp (2026.12.06)", message)
+        pip.assert_not_called()  # não descarrega nada
+
+    def test_versao_nova(self):
+        ok, message, pip = self.run_update("2026.12.06", "2026.12.20")
+        pip.assert_called_once()
+        self.assertIn("atualizado de 2026.12.06 para 2026.12.20", message)
+
+    def test_pypi_sem_resposta_usa_o_pip(self):
+        ok, message, pip = self.run_update("2026.12.06", None, pip_output="Requirement already satisfied")
+        pip.assert_called_once()
+        self.assertIn("Já tens a versão mais recente", message)
+
+
 class InstallTools(unittest.TestCase):
     """Oferta para instalar o ffmpeg e o Deno (nada é instalado nestes testes)."""
 

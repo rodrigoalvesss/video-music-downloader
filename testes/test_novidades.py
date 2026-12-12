@@ -278,6 +278,88 @@ class Excerpt(unittest.TestCase):
         self.assertTrue(path.endswith("Teste (0m10s-0m20s).mp4"))
 
 
+class ExcerptPerLink(unittest.TestCase):
+    """Cada link da fila tem o seu excerto."""
+
+    def test_links_da_fila_com_excertos_diferentes(self):
+        folder, ui = tempfile.mkdtemp(), FakeUi()
+        job = make_job(folder, ui, urls=["https://youtu.be/aaa"], excerpt=(10, 20))
+        job.add_urls(["https://youtu.be/bbb"])              # sem excerto: vídeo inteiro
+        job.add_urls(["https://youtu.be/ccc"], (30, 45))    # com o seu excerto
+        with mock.patch.object(downloader, "_youtube_dl", fake_youtube(folder)), \
+             mock.patch.object(downloader, "has_ffmpeg", return_value=True):
+            job._run()
+        paths = [os.path.basename(p) for _t, _u, p in ui.history]
+        self.assertEqual(paths, ["Teste (0m10s-0m20s).mp4", "Teste.mp4", "Teste (0m30s-0m45s).mp4"])
+
+
+class RangeSliderMath(unittest.TestCase):
+    """As contas da barra do excerto (posição <-> tempo e o arrastar)."""
+
+    def test_posicao_e_tempo(self):
+        from app import range_slider as rs
+        self.assertEqual(rs.value_to_x(60, 240, left=10, width=400), 110)
+        self.assertEqual(rs.x_to_value(110, 240, left=10, width=400), 60)
+        self.assertEqual(rs.x_to_value(-50, 240, left=10, width=400), 0)     # antes do início
+        self.assertEqual(rs.x_to_value(9999, 240, left=10, width=400), 240)  # depois do fim
+
+    def test_arrastar(self):
+        from app import range_slider as rs
+        self.assertEqual(rs.drag_range("start", 50, 0, 100, 200), (50, 100))
+        self.assertEqual(rs.drag_range("start", 150, 0, 100, 200), (99, 100))  # não passa o fim
+        self.assertEqual(rs.drag_range("end", 10, 20, 100, 200), (20, 21))     # nem o início
+        self.assertEqual(rs.drag_range("move", 80, 20, 50, 200, offset=10), (70, 100))
+        self.assertEqual(rs.drag_range("move", 195, 20, 50, 200, offset=0), (170, 200))  # fica dentro
+
+
+class Updater(unittest.TestCase):
+    """Instalação de versões novas (sem internet nem trocas a sério)."""
+
+    def test_script_com_os_caminhos_e_a_reposicao(self):
+        from app import updater
+        script = updater.build_script(1234, r"C:\Apps\O'Neil\VideoMusicDownloader",
+                                      r"C:\Apps\O'Neil\VideoMusicDownloader.novo\VideoMusicDownloader",
+                                      "1.4.0", log_file=r"C:\log.txt")
+        self.assertIn("$pidApp = 1234", script)
+        self.assertIn(r"$app = 'C:\Apps\O''Neil\VideoMusicDownloader'", script)  # plica duplicada
+        self.assertIn(r"$old = 'C:\Apps\O''Neil\VideoMusicDownloader.antigo'", script)
+        self.assertIn("Falhou, a repor a versao antiga", script)
+        self.assertIn("Wait-Process -Id $pidApp", script)
+
+    def test_impressao_digital_errada_nao_instala(self):
+        from app import updater
+
+        def fake_download(url, dest, on_progress, cancelled, user_agent):
+            with open(dest, "wb") as f:
+                f.write(b"conteudo falso")
+
+        release = {"zip_url": "https://z/app.zip", "sha256": "0" * 64}
+        with mock.patch.object(updater, "download", fake_download), \
+             mock.patch.object(updater, "extract") as extract:
+            with self.assertRaises(updater.UpdateError):
+                updater.prepare(release, None, lambda: False, "teste")
+        extract.assert_not_called()
+
+    def test_extrai_e_encontra_a_app(self):
+        import zipfile
+        from app import updater
+        folder = tempfile.mkdtemp()
+        zip_path = os.path.join(folder, "app.zip")
+        with zipfile.ZipFile(zip_path, "w") as z:
+            z.writestr("VideoMusicDownloader/VideoMusicDownloader.exe", "exe")
+            z.writestr("VideoMusicDownloader/_internal/base.dll", "dll")
+        found = updater.extract(zip_path, os.path.join(folder, "destino"))
+        self.assertTrue(os.path.isfile(os.path.join(found, "VideoMusicDownloader.exe")))
+        with zipfile.ZipFile(zip_path, "w") as z:
+            z.writestr("outra_coisa.txt", "x")
+        with self.assertRaises(updater.UpdateError):
+            updater.extract(zip_path, os.path.join(folder, "destino2"))
+
+    def test_a_partir_do_codigo_nao_se_instala_sozinha(self):
+        from app import updater
+        self.assertFalse(updater.can_self_update())  # nos testes não é o .exe
+
+
 class History(unittest.TestCase):
     """Histórico em historico.json (numa pasta temporária, nunca a real)."""
 
@@ -374,9 +456,17 @@ class NewAppRelease(unittest.TestCase):
 
     def test_ha_versao_nova(self):
         page = "https://github.com/x/y/releases/tag/v1.4.0"
-        self.assertEqual(self.check("1.3.0", {"tag_name": "v1.4.0", "html_url": page}),
-                         ("1.4.0", page))
+        answer = {"tag_name": "v1.4.0", "html_url": page, "assets": [
+            {"name": "notas.txt", "browser_download_url": "x", "digest": "sha256:00"},
+            {"name": "VideoMusicDownloader-windows.zip", "browser_download_url": "https://z/app.zip",
+             "digest": "sha256:ABCDEF"}]}
+        self.assertEqual(self.check("1.3.0", answer),
+                         {"version": "1.4.0", "page": page, "zip_url": "https://z/app.zip",
+                          "sha256": "abcdef"})
         self.assertTrue(self.url.endswith("/releases/latest"))
+        # Sem o .zip (ou sem impressão digital): avisa na mesma, mas sem dados para instalar.
+        release = self.check("1.3.0", {"tag_name": "v1.4.0", "html_url": page})
+        self.assertEqual((release["zip_url"], release["sha256"]), (None, None))
 
     def test_mesma_versao_ou_mais_antiga(self):
         self.assertIsNone(self.check("1.3.0", {"tag_name": "v1.3.0", "html_url": "u"}))

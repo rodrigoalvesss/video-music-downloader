@@ -175,6 +175,20 @@ def excerpt_label(excerpt, for_file=False):
     return f"{format_time(start)}–{format_time(end) if end is not None else 'fim'}"
 
 
+def get_duration(url):
+    """Duração do vídeo em segundos (para a barra do excerto), sem o descarregar.
+    Devolve None se não for possível (link inválido, playlist, sem internet…)."""
+    options = {"logger": _SilentLogger(), "quiet": True, "noprogress": True,
+               "noplaylist": True, "skip_download": True}
+    try:
+        with _youtube_dl(options) as ydl:
+            info = ydl.extract_info(url, download=False, process=False)
+    except Exception:
+        return None
+    duration = info.get("duration") if isinstance(info, dict) else None
+    return int(duration) if duration else None
+
+
 def ytdlp_version():
     from yt_dlp.version import __version__
     return __version__
@@ -262,8 +276,9 @@ def latest_ytdlp_version():
 
 def newer_app_release(current):
     """Pergunta ao GitHub qual é a Release mais recente da app.
-    Devolve (versão, link da página) se for mais nova do que `current`, senão None.
-    Sem internet ou sem resposta também devolve None (não é um erro a mostrar)."""
+    Se for mais nova do que `current`, devolve um dicionário com "version", "page"
+    (página da Release), "zip_url" e "sha256" (do .zip da app; None se faltarem).
+    Senão, ou sem internet/resposta, devolve None (não é um erro a mostrar)."""
     import json
     import urllib.request
     from app.settings import GITHUB_REPO
@@ -275,10 +290,18 @@ def newer_app_release(current):
             data = json.load(response)
         version = data["tag_name"].lstrip("vV")  # as etiquetas são "v1.3.0"
         page = data["html_url"]
+        # O .zip da app e a sua impressão digital ("sha256:…"), publicada pelo GitHub.
+        zip_url = sha256 = None
+        for asset in data.get("assets") or []:
+            if asset.get("name", "").endswith("-windows.zip"):
+                zip_url = asset.get("browser_download_url")
+                digest = asset.get("digest") or ""
+                sha256 = digest[len("sha256:"):].lower() if digest.startswith("sha256:") else None
+                break
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         return None
     if _version_tuple(version) > _version_tuple(current):
-        return version, page
+        return {"version": version, "page": page, "zip_url": zip_url, "sha256": sha256}
     return None
 
 
@@ -408,9 +431,11 @@ class DownloadJob:
         self.embed = embed      # extra "Legendas dentro do vídeo"
         self.music_mode = music_mode  # modo "Música (MP3)": todos os links são músicas
         # Excerto: (início, fim) em segundos, ou None para o vídeo inteiro.
+        # Cada link tem o seu (link -> excerto); `excerpt` vale para os links iniciais.
         # Com excerto, os tempos da letra e das legendas não batiam certo com o
         # pedaço, por isso não há janela "Letra" nem legendas dentro do vídeo.
-        self.excerpt = excerpt
+        self._excerpts = {u: excerpt for u in self._pending} if excerpt else {}
+        self.excerpt = excerpt  # excerto do link que está a ser tratado agora
         self._current_media = None  # vídeo/MP3 do link atual (para as legendas no MP4)
         self._last_txt = None       # última transcrição do link atual (para o histórico)
         self.folder = folder
@@ -431,15 +456,17 @@ class DownloadJob:
     def cancel(self):
         self._cancel.set()
 
-    def add_urls(self, urls):
-        """Acrescenta links à fila (usam as opções deste download). Devolve quantos
-        eram novos, ou None se o download já acabou (é preciso começar outro)."""
+    def add_urls(self, urls, excerpt=None):
+        """Acrescenta links à fila (usam as opções deste download, com o seu próprio
+        excerto). Devolve quantos eram novos, ou None se o download já acabou."""
         with self._lock:
             if self._closed:
                 return None
             new = [u for u in dict.fromkeys(urls) if u not in self._seen]
             self._seen.update(new)
             self._pending.extend(new)
+            if excerpt:
+                self._excerpts.update({u: excerpt for u in new})
         return len(new)
 
     # ----- opções do yt-dlp -----
@@ -573,9 +600,6 @@ class DownloadJob:
     def _run(self):
         ok = done = 0
         cancelled = False
-        if self.excerpt and self.want_video:
-            self.ui.log(f"✂ Excerto {excerpt_label(self.excerpt)}: sem janela Letra nem legendas "
-                        "dentro do vídeo; as transcrições são do vídeo inteiro.")
         while True:
             if self._cancel.is_set():
                 with self._lock:
@@ -616,8 +640,12 @@ class DownloadJob:
             raise FriendlyError("Link inválido: tem de começar por http:// ou https://")
         if self.want_video and self.quality == "audio" and not has_ffmpeg():
             raise FriendlyError("A conversão para MP3 precisa do ffmpeg, que não foi encontrado.")
-        if self.want_video and self.excerpt and not has_ffmpeg():
+        self.excerpt = self._excerpts.get(url) if self.want_video else None
+        if self.excerpt and not has_ffmpeg():
             raise FriendlyError("Para descarregar só um excerto é preciso o ffmpeg, que não foi encontrado.")
+        if self.excerpt:
+            self.ui.log(f"{prefix}✂ Excerto {excerpt_label(self.excerpt)}: sem janela Letra nem "
+                        "legendas dentro do vídeo; as transcrições são do vídeo inteiro.")
         self._last_txt = None
 
         self._phase = "info"

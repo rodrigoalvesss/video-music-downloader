@@ -4,6 +4,7 @@ import os
 import queue
 import re
 import subprocess
+import sys
 import threading
 import tkinter as tk
 import tkinter.font as tkfont
@@ -15,8 +16,11 @@ from app import downloader
 from app import history
 from app import style
 from app import transcript
+from app import lyrics
 from app import transcricao_local
-from app.settings import APP_NAME, APP_VERSION, flash_taskbar, load_settings, save_settings, set_window_icon
+from app import updater
+from app.range_slider import RangeSlider
+from app.settings import APP_NAME, running_version, flash_taskbar, load_settings, save_settings, set_window_icon
 
 # Idiomas do menu de transcrição -> código usado nas legendas do YouTube.
 LANGUAGES = {
@@ -205,6 +209,14 @@ class App(ctk.CTk):
         self.lyrics_items = []       # músicas à espera da janela "Letra"
         self._links_lines = LINKS_MIN_LINES
         self._last_auto_paste = None  # texto já colado sozinho (não volta a colá-lo)
+        # Excerto: o link a que se aplica, durações já lidas (link -> segundos ou None)
+        self._excerpt_url = None
+        self._durations = {}
+        self._fetching = set()        # links cuja duração está a ser lida
+        self._links_after = None      # espera depois de mexer nos links (ver _on_links_changed)
+        self._syncing = False         # True enquanto a barra escreve nos campos (evita voltas)
+        self._updating = False        # a descarregar a versão nova da app?
+        self._update_cancel = None
         self._ytdlp_version = "…"     # chega do preload, numa thread
         self._new_release = None      # (versão, link) se houver uma Release mais nova
 
@@ -225,7 +237,7 @@ class App(ctk.CTk):
                          daemon=True).start()
         # Há uma versão nova da app no GitHub? (sem resposta, não mostra nada)
         threading.Thread(target=lambda: self.queue.put(
-            ("new_release", downloader.newer_app_release(APP_VERSION))), daemon=True).start()
+            ("new_release", downloader.newer_app_release(running_version()))), daemon=True).start()
 
     # ----- construção da interface -----
 
@@ -255,7 +267,7 @@ class App(ctk.CTk):
             value=PLAYLIST_ALL if self.settings["playlist"] else PLAYLIST_ONE)
         ctk.CTkSegmentedButton(links, values=[PLAYLIST_ONE, PLAYLIST_ALL],
                                variable=self.playlist_var,
-                               command=lambda _v: self._save()).grid(
+                               command=lambda _v: (self._save(), self._on_links_changed())).grid(
             row=0, column=0, columnspan=2, sticky="e", padx=C, pady=(C - 4, 0))
         self.links_box = ctk.CTkTextbox(links, wrap="none")
         self.links_box.configure(height=_text_height(self.links_box, LINKS_MIN_LINES))
@@ -333,21 +345,42 @@ class App(ctk.CTk):
                                command=self._open_folder).grid(row=0, column=2)
 
         # Excerto: só um pedaço do vídeo. Não fica guardado (apaga-se ao fechar a app).
-        ctk.CTkLabel(grid, text="Excerto:").grid(row=1, column=0, sticky="w", padx=(0, 12), **row_gap)
+        # Cada link tem o seu excerto: só se escolhe com um link na caixa (ver _update_excerpt_area).
+        ctk.CTkLabel(grid, text="Excerto:").grid(row=1, column=0, sticky="nw", padx=(0, 12),
+                                                 pady=(0, 12))
         excerpt = ctk.CTkFrame(grid, **plain)
-        excerpt.grid(row=1, column=1, sticky="w", **row_gap)
+        excerpt.grid(row=1, column=1, sticky="ew", **row_gap)
+        excerpt.grid_columnconfigure(0, weight=1)
+        # Linha da barra (só aparece quando se sabe a duração):  0:00 ──●████●── 3:42
+        self.excerpt_bar = ctk.CTkFrame(excerpt, **plain)
+        self.excerpt_bar.grid_columnconfigure(1, weight=1)
+        ctk.CTkLabel(self.excerpt_bar, text="0:00", text_color=style.muted()).grid(
+            row=0, column=0, padx=(0, 10))
+        self.range_slider = RangeSlider(self.excerpt_bar, command=self._on_slider_moved)
+        self.range_slider.grid(row=0, column=1, sticky="ew")
+        self.duration_label = ctk.CTkLabel(self.excerpt_bar, text="", text_color=style.muted())
+        self.duration_label.grid(row=0, column=2, padx=(10, 0))
+        # Linha dos campos: de [1:20] a [2:05]  (nota)
+        self.excerpt_fields = fields = ctk.CTkFrame(excerpt, **plain)
+        fields.grid(row=1, column=0, sticky="w")
+        # Com vários links, os campos dão lugar a esta explicação.
+        self.excerpt_several = ctk.CTkLabel(
+            excerpt, text_color=style.muted(), justify="left", anchor="w",
+            text="Com vários links, os vídeos descarregam-se inteiros.\n"
+                 "Para cortar, cola um link de cada vez (podes juntá-los à fila).")
         self.excerpt_start_var = tk.StringVar()
         self.excerpt_end_var = tk.StringVar()
         for var in (self.excerpt_start_var, self.excerpt_end_var):
-            var.trace_add("write", lambda *_: self._update_more_header())
-        ctk.CTkLabel(excerpt, text="de").pack(side="left", padx=(0, 8))
-        ctk.CTkEntry(excerpt, textvariable=self.excerpt_start_var, width=80,
-                     placeholder_text="1:20").pack(side="left")
-        ctk.CTkLabel(excerpt, text="a").pack(side="left", padx=8)
-        ctk.CTkEntry(excerpt, textvariable=self.excerpt_end_var, width=80,
-                     placeholder_text="2:05").pack(side="left")
-        ctk.CTkLabel(excerpt, text="vazio = vídeo inteiro", text_color=style.muted()).pack(
-            side="left", padx=(12, 0))
+            var.trace_add("write", lambda *_: self._on_excerpt_typed())
+        ctk.CTkLabel(fields, text="de").pack(side="left", padx=(0, 8))
+        self.excerpt_start_entry = ctk.CTkEntry(fields, textvariable=self.excerpt_start_var, width=80)
+        self.excerpt_start_entry.pack(side="left")
+        ctk.CTkLabel(fields, text="a").pack(side="left", padx=8)
+        self.excerpt_end_entry = ctk.CTkEntry(fields, textvariable=self.excerpt_end_var, width=80)
+        self.excerpt_end_entry.pack(side="left")
+        self.excerpt_note = ctk.CTkLabel(fields, text="vazio = vídeo inteiro",
+                                         text_color=style.muted())
+        self.excerpt_note.pack(side="left", padx=(12, 0))
 
         ctk.CTkLabel(grid, text="Extras:").grid(row=2, column=0, sticky="w", padx=(0, 12))
         extras = ctk.CTkFrame(grid, **plain)
@@ -448,6 +481,7 @@ class App(ctk.CTk):
 
     def _resize_links(self):
         """A caixa de links começa com 2 linhas e cresce até 6 (depois tem scroll)."""
+        self._on_links_changed()  # o excerto depende dos links (ver _update_excerpt_area)
         lines = int(self.links_box.index("end-1c").split(".")[0])
         wanted = max(LINKS_MIN_LINES, min(LINKS_MAX_LINES, lines))
         if wanted != self._links_lines:
@@ -491,20 +525,89 @@ class App(ctk.CTk):
 
     def _update_version_label(self):
         """Rodapé: "v1.3.0 · yt-dlp …", ou o aviso de versão nova (na cor de destaque)."""
-        versions = f"v{APP_VERSION} · yt-dlp {self._ytdlp_version}"
+        versions = f"v{running_version()} · yt-dlp {self._ytdlp_version}"
         if self._new_release:
-            self.version_label.configure(text=f"Versão nova disponível: {self._new_release[0]}",
+            action = ("instalar" if updater.can_self_update()
+                      else "abrir a página da Release no browser")
+            self.version_label.configure(text=f"Versão nova disponível: {self._new_release['version']}",
                                          text_color=style.accent_text(), cursor="hand2")
-            self.version_tip.set_text(f"Tens a {versions}.\nClica para abrir a página da "
-                                      "Release no browser.")
+            self.version_tip.set_text(f"Tens a {versions}.\nClica para {action}.")
         else:
             self.version_label.configure(text=versions, text_color=style.muted(), cursor="")
             self.version_tip.set_text("")
 
     def _open_new_release(self):
-        if self._new_release:
+        """Clique no aviso de versão nova: instala-a (na app gerada) ou abre a página."""
+        release = self._new_release
+        if not release or self._updating:
+            return
+        has_files = release.get("zip_url") and release.get("sha256")
+        if not updater.can_self_update() or not has_files:
+            if getattr(sys, "frozen", False) and has_files:  # .exe numa pasta só de leitura
+                messagebox.showinfo("Versão nova", "A app não consegue escrever na pasta onde "
+                                    "está, por isso não se pode atualizar sozinha.\n\n"
+                                    "Vou abrir a página da Release para a descarregares.")
             import webbrowser
-            webbrowser.open(self._new_release[1])
+            webbrowser.open(release["page"])
+            return
+        if self.job:
+            messagebox.showinfo("Versão nova", "Espera que o download acabe e volta a carregar "
+                                "em «Versão nova disponível».")
+            return
+        if not messagebox.askyesno(
+                "Versão nova",
+                f"Instalar a versão {release['version']}?\n\n"
+                "A app descarrega cerca de 120 MB, fecha-se e volta a abrir já atualizada.\n"
+                "As tuas definições e o histórico ficam como estão."):
+            return
+        self._updating = True
+        self._update_cancel = threading.Event()
+        self.download_btn.configure(state="disabled")
+        self.update_btn.configure(state="disabled")
+        self.cancel_btn.configure(state="normal")
+        self._set_progress(0)
+        self.status_label.configure(text=f"A descarregar a versão {release['version']}…")
+
+        def on_progress(fraction, speed, eta):
+            self.queue.put(("progress", fraction, {"kind": "versão nova", "speed": speed, "eta": eta}))
+
+        def work():  # numa thread: o resultado volta pela fila
+            try:
+                folder = updater.prepare(release, on_progress, self._update_cancel.is_set,
+                                         lyrics.USER_AGENT)
+                self.queue.put(("update_ready", folder))
+            except InterruptedError:
+                self.queue.put(("update_failed", None))
+            except updater.UpdateError as e:
+                self.queue.put(("update_failed", str(e)))
+            except Exception as e:  # inesperado: mostra-o, a app continua como estava
+                self.queue.put(("update_failed", f"Erro inesperado: {e}"))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _finish_app_update(self, folder, error):
+        """Fim do download da versão nova: troca as pastas (fechando a app) ou avisa do erro."""
+        if folder:
+            self.status_label.configure(text="A instalar… a app vai fechar e abrir de novo.")
+            self.update_idletasks()
+            try:
+                updater.launch_script(updater.build_script(
+                    os.getpid(), updater.app_dir(), folder, self._new_release["version"]))
+            except OSError as e:
+                error = f"Não foi possível começar a instalação: {e}"
+            else:
+                self._save()
+                self.destroy()  # o script espera que a app feche para trocar as pastas
+                return
+        self._updating = False
+        self._set_busy(False)
+        self.detail_label.configure(text="")
+        self._set_progress(0)
+        if error:
+            self.status_label.configure(text="A versão nova não foi instalada.")
+            messagebox.showerror("Versão nova", error)
+        else:
+            self.status_label.configure(text="Instalação da versão nova cancelada.")
 
     def _open_history(self):
         from app.history_window import HistoryWindow  # só carrega quando é usado
@@ -527,6 +630,104 @@ class App(ctk.CTk):
         except downloader.FriendlyError:
             return ""
         return f"Excerto {downloader.excerpt_label(excerpt)}" if excerpt else ""
+
+    # ----- excerto: barra, campos e duração do vídeo -----
+
+    def _current_links(self):
+        lines = self.links_box.get("1.0", "end").splitlines()
+        return list(dict.fromkeys(l.strip() for l in lines if l.strip()))  # sem repetidos
+
+    def _single_excerpt_link(self):
+        """O link a que o excerto se aplica: só quando há um link (e não é uma playlist
+        inteira). Com vários, cada um precisaria do seu, por isso não há excerto."""
+        links = self._current_links()
+        if len(links) != 1:
+            return None
+        if self.playlist_var.get() == PLAYLIST_ALL and re.search(r"[?&]list=|/playlist", links[0]):
+            return None
+        return links[0]
+
+    def _on_links_changed(self):
+        """Os links mudaram: atualiza o excerto meio segundo depois da última mudança
+        (para não pedir a duração a cada letra escrita)."""
+        if self._links_after:
+            self.after_cancel(self._links_after)
+        self._links_after = self.after(500, self._update_excerpt_area)
+
+    def _update_excerpt_area(self):
+        """Mostra a barra (um link, duração conhecida), só os campos, ou a nota de vários links."""
+        self._links_after = None
+        url = self._single_excerpt_link()
+        if url != self._excerpt_url:  # outro link: volta ao vídeo inteiro
+            self._excerpt_url = url
+            self._set_excerpt_fields("", "")
+            self.range_slider.duration = 0  # obriga a preparar a barra para este vídeo
+        several = bool(self._current_links()) and url is None
+        if several:  # sem campos: só a explicação
+            self.excerpt_fields.grid_remove()
+            self.excerpt_several.grid(row=1, column=0, sticky="w")
+        else:
+            self.excerpt_several.grid_remove()
+            self.excerpt_fields.grid()
+        duration = self._durations.get(url) if url else None
+        if duration:
+            if self.range_slider.duration != duration:
+                self.range_slider.set_duration(duration)
+                self.duration_label.configure(text=downloader.format_time(duration))
+            self.excerpt_bar.grid(row=0, column=0, sticky="ew", pady=(0, 8))
+            self._on_excerpt_typed()  # põe as pegas onde os campos dizem
+        else:
+            self.excerpt_bar.grid_remove()
+            if url and url not in self._durations and url not in self._fetching:
+                self._fetching.add(url)
+                threading.Thread(target=lambda: self.queue.put(
+                    ("duration", url, downloader.get_duration(url))), daemon=True).start()
+        if url in self._fetching:
+            note = "A ler a duração do vídeo…"
+        elif url and not duration:
+            note = "vazio = vídeo inteiro (duração desconhecida)"
+        else:
+            note = self._excerpt_length_text() if duration else "vazio = vídeo inteiro"
+        self.excerpt_note.configure(text=note)
+        self._fit_height()
+
+    def _excerpt_length_text(self):
+        """Nota ao lado dos campos quando há barra: quanto dura o excerto escolhido."""
+        start, end = self.range_slider.start, self.range_slider.end
+        if (start, end) == (0, self.range_slider.duration):
+            return "vídeo inteiro"
+        length = end - start
+        return f"{length} segundos" if length < 60 else f"{downloader.format_time(length)} de excerto"
+
+    def _set_excerpt_fields(self, start_text, end_text):
+        self._syncing = True  # a barra a escrever nos campos não deve mexer na barra
+        self.excerpt_start_var.set(start_text)
+        self.excerpt_end_var.set(end_text)
+        self._syncing = False
+        self._update_more_header()
+
+    def _on_slider_moved(self, start, end):
+        """A barra mexeu: escreve os tempos nos campos (vazios = vídeo inteiro)."""
+        if (start, end) == (0, self.range_slider.duration):
+            self._set_excerpt_fields("", "")
+        else:
+            self._set_excerpt_fields(downloader.format_time(start), downloader.format_time(end))
+        self.excerpt_note.configure(text=self._excerpt_length_text())
+
+    def _on_excerpt_typed(self):
+        """Escreveram nos campos: as pegas da barra acompanham (se o tempo for válido)."""
+        self._update_more_header()
+        # (winfo_manager() é "" quando a barra está escondida com grid_remove)
+        if self._syncing or not self.range_slider.duration or not self.excerpt_bar.winfo_manager():
+            return
+        try:
+            excerpt = downloader.parse_excerpt(self.excerpt_start_var.get(), self.excerpt_end_var.get())
+        except downloader.FriendlyError:
+            return  # a meio de escrever: espera por um tempo válido
+        duration = self.range_slider.duration
+        start, end = excerpt if excerpt else (0, duration)
+        self.range_slider.set_range(start, duration if end is None else end)
+        self.excerpt_note.configure(text=self._excerpt_length_text())
 
     def _choose_folder(self):
         chosen = filedialog.askdirectory(initialdir=self.folder_var.get() or None,
@@ -652,12 +853,24 @@ class App(ctk.CTk):
         if not urls:
             messagebox.showinfo("Sem links", "Cola pelo menos um link de vídeo.")
             return
+        # O excerto é deste link (só existe com um link na caixa).
+        try:
+            excerpt = downloader.parse_excerpt(self.excerpt_start_var.get(),
+                                               self.excerpt_end_var.get())
+        except downloader.FriendlyError as e:
+            messagebox.showerror("Excerto", str(e))
+            return
+        if self._single_excerpt_link() is None:
+            excerpt = None
         if self.job:
-            # Já há um download a correr: os links entram na fila dele.
-            added = self.job.add_urls(urls)
+            # Já há um download a correr: os links entram na fila dele, com o seu excerto.
+            if self.job.want_video is False:
+                excerpt = None  # em "Só transcrição" não há vídeo para cortar
+            added = self.job.add_urls(urls, excerpt)
             if added is not None:
-                self._clear_links()
-                self._append_log(f"+ {added} link(s) na fila." if added else
+                self._clear_links()  # (o excerto volta a vazio para o link seguinte)
+                cut = f" (excerto {downloader.excerpt_label(excerpt)})" if excerpt and added else ""
+                self._append_log(f"+ {added} link(s) na fila{cut}." if added else
                                  "Esses links já estavam na fila.")
                 return
             # (o download acabou mesmo agora: começa um novo, como de costume)
@@ -668,12 +881,6 @@ class App(ctk.CTk):
             messagebox.showerror("Pasta inválida", f"Não consigo usar a pasta:\n{folder}")
             return
         mode = self.mode_var.get()
-        try:
-            excerpt = downloader.parse_excerpt(self.excerpt_start_var.get(),
-                                               self.excerpt_end_var.get())
-        except downloader.FriendlyError as e:
-            messagebox.showerror("Excerto", str(e))
-            return
         if mode == MODE_TEXT:
             excerpt = None  # em "Só transcrição" não há vídeo para cortar
         self._save()
@@ -700,6 +907,11 @@ class App(ctk.CTk):
         self.job.start()
 
     def _cancel_download(self):
+        if self._updating:  # a descarregar a versão nova da app
+            self._update_cancel.set()
+            self.cancel_btn.configure(state="disabled")
+            self.status_label.configure(text="A cancelar…")
+            return
         if self.job:
             self.job.cancel()
             self.status_label.configure(text="A cancelar…")
@@ -765,6 +977,16 @@ class App(ctk.CTk):
         elif kind == "version":
             self._ytdlp_version = args[0]
             self._update_version_label()
+        elif kind == "duration":
+            url, seconds = args
+            self._durations[url] = seconds
+            self._fetching.discard(url)
+            if url == self._excerpt_url:
+                self._update_excerpt_area()
+        elif kind == "update_ready":
+            self._finish_app_update(args[0], None)
+        elif kind == "update_failed":
+            self._finish_app_update(None, args[0])
         elif kind == "new_release":
             self._new_release = args[0]  # (versão, link) ou None
             self._update_version_label()
@@ -881,5 +1103,7 @@ class App(ctk.CTk):
             return
         if self.job:
             self.job.cancel()
+        if self._updating:
+            self._update_cancel.set()  # pára o download da versão nova (não instala nada)
         self._save()
         self.destroy()

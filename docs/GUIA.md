@@ -13,8 +13,11 @@ Os detalhes que não cabem no [README](../README.md): o que a app faz sozinha, o
 - **Atualizar yt-dlp** (no rodapé): quando o YouTube muda e os downloads começam a falhar. Se
   já tiveres a versão mais recente, a app diz-te e não descarrega nada.
 - **Versão nova da app:** ao abrir, a app pergunta ao GitHub se há uma Release mais recente. Se
-  houver, o rodapé mostra «Versão nova disponível» (clica para abrir a página da Release). A app
-  não descarrega nem instala nada sozinha.
+  houver, o rodapé mostra «Versão nova disponível». Ao clicar, a app pergunta se a deve instalar:
+  descarrega o `.zip` (~120 MB), confirma a impressão digital (SHA-256) publicada pelo GitHub,
+  fecha-se e volta a abrir já atualizada. Se algo falhar, fica a versão antiga; o que aconteceu
+  fica em `%APPDATA%\VideoMusicDownloader\atualizacao.log`. A partir do código (`python main.py`),
+  o clique abre a página da Release (atualiza com `git pull`).
 
 ### Colar links automaticamente
 
@@ -24,8 +27,15 @@ vez. Desliga-se na caixa **colar sozinho ao copiar**, ao lado do título «Links
 
 ### Só um excerto
 
-Em **Mais opções → Excerto**, escreve o início e o fim (`80`, `1:20` ou `1:02:03`). Vazio é o vídeo
-inteiro; só o início vai até ao fim, só o fim começa no início.
+Com **um** link na caixa, a app lê a duração do vídeo e **Mais opções → Excerto** mostra uma barra
+com duas pegas: arrasta-as para escolher o início e o fim, ou arrasta a parte colorida para mover o
+excerto inteiro. Também podes escrever os tempos nos campos (`80`, `1:20` ou `1:02:03`); a barra
+acompanha. Vazio é o vídeo inteiro; só o início vai até ao fim, só o fim começa no início.
+
+Cada link tem o seu excerto. Para cortar vários vídeos, cola-os **um de cada vez**: escolhe o
+excerto, carrega em **Descarregar**, cola o seguinte, escolhe o excerto dele e carrega em
+**Adicionar à fila**. Com vários links (ou uma playlist inteira) na caixa, o excerto fica desligado
+e os vídeos descarregam-se inteiros.
 
 - O ficheiro fica com o intervalo no nome (`Título (1m20s-2m05s).mp4`), para não substituir o
   vídeo inteiro.
@@ -187,6 +197,8 @@ video-music-downloader/
 | `lyrics_window.py` | Janela «Letra da música». |
 | `history.py` | Histórico dos downloads (`historico.json`). |
 | `history_window.py` | Janela «Histórico». |
+| `range_slider.py` | Barra com duas pegas do excerto. |
+| `updater.py` | Instalação de versões novas (download, SHA-256, troca das pastas). |
 | `review.py` | Revisão: limpeza, glossário e revisão com IA. |
 | `review_window.py` | Janela «Rever transcrição», glossário e chave da API. |
 | `settings.py` | Definições em `%APPDATA%`, ícone nítido e aviso na barra de tarefas. |

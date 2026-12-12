@@ -54,6 +54,9 @@ class _HeadlessUi:
     def lyrics_candidate(self, data):
         pass
 
+    def history_add(self, title, url, path):
+        pass  # o autoteste não mexe no histórico
+
 
 def _test_local_transcript(folder, files, report):
     """Transcrição no PC (Whisper) do vídeo descarregado. Confirma que o .exe leva

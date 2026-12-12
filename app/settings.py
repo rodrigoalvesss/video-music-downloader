@@ -22,6 +22,7 @@ DEFAULTS = {
     # são automáticas, por isso não têm definição.
     "extra_review": False,     # botão "Rever transcrição…"
     "extra_embed": False,      # pôr a transcrição e a letra dentro do MP4
+    "auto_paste": True,        # colar sozinho os links do YouTube copiados
     "playlist": False,         # links de playlist: False = só o vídeo, True = playlist inteira
     "more_options": False,     # secção "Mais opções" aberta?
 }

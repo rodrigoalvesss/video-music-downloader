@@ -9,8 +9,35 @@ Os detalhes que não cabem no [README](../README.md): o que a app faz sozinha, o
 - **Fila:** durante um download, o botão principal passa a **Adicionar à fila**.
 - **Playlists:** em «Playlist inteira», o que já existe na pasta é saltado. Voltar a descarregar
   a mesma playlist só traz os vídeos novos.
-- **Mais opções:** a pasta de destino e os extras.
+- **Mais opções:** a pasta de destino, o excerto e os extras.
 - **Atualizar yt-dlp** (no rodapé): quando o YouTube muda e os downloads começam a falhar.
+
+### Colar links automaticamente
+
+Se a caixa de links estiver vazia e tiveres links do YouTube copiados, a app cola-os sozinha ao
+abrir ou quando voltas à janela. Só cola links do YouTube, e o mesmo texto copiado só é colado uma
+vez. Desliga-se na caixa **colar sozinho ao copiar**, ao lado do título «Links».
+
+### Só um excerto
+
+Em **Mais opções → Excerto**, escreve o início e o fim (`80`, `1:20` ou `1:02:03`). Vazio é o vídeo
+inteiro; só o início vai até ao fim, só o fim começa no início.
+
+- O ficheiro fica com o intervalo no nome (`Título (1m20s-2m05s).mp4`), para não substituir o
+  vídeo inteiro.
+- O corte é certo ao segundo, mas o vídeo tem de ser convertido, por isso demora mais. Precisa do
+  ffmpeg.
+- Com excerto não abre a janela Letra nem se põem legendas dentro do vídeo (os tempos não batiam
+  certo). As transcrições são do vídeo inteiro.
+- O excerto não fica guardado: apaga-se ao fechar a app. Enquanto estiver preenchido, aparece no
+  título de «Mais opções».
+
+### Histórico
+
+O botão **Histórico…** (no rodapé) mostra os downloads, do mais recente para o mais antigo (até
+200). Escolhe uma linha e carrega em **Mostrar na pasta** (ou faz duplo clique) ou em
+**Descarregar outra vez**, que põe o link na caixa de links. **Limpar histórico** apaga só a lista,
+não os ficheiros. A lista fica em `%APPDATA%\VideoMusicDownloader\historico.json`, só no teu PC.
 
 ## Automático
 
@@ -85,7 +112,8 @@ A transcrição e a letra com tempos passam a ser também faixas de legendas den
 ## Definições e aspeto
 
 As definições ficam em `%APPDATA%\VideoMusicDownloader` (cola isto na barra de endereço do
-Explorador): `settings.json`, `glossario.json`, `theme.json` e a pasta `yt_dlp_atualizado`. Assim
+Explorador): `settings.json`, `glossario.json`, `historico.json`, `theme.json` e a pasta
+`yt_dlp_atualizado`. Assim
 podes mudar a app de sítio sem perder nada.
 
 Para mudar as cores e as margens, edita o `theme.json` dessa pasta e reinicia a app. Cada cor é um
@@ -153,6 +181,8 @@ video-music-downloader/
 | `transcricao_local.py` | Transcrição no PC com o faster-whisper. |
 | `lyrics.py` | Deteção de músicas, letra da descrição, LRCLIB, Genius e etiquetas do MP3. |
 | `lyrics_window.py` | Janela «Letra da música». |
+| `history.py` | Histórico dos downloads (`historico.json`). |
+| `history_window.py` | Janela «Histórico». |
 | `review.py` | Revisão: limpeza, glossário e revisão com IA. |
 | `review_window.py` | Janela «Rever transcrição», glossário e chave da API. |
 | `settings.py` | Definições em `%APPDATA%`, ícone nítido e aviso na barra de tarefas. |

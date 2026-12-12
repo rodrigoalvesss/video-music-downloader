@@ -40,6 +40,9 @@ class FakeUi:
     def lyrics_candidate(self, item):
         self.songs = getattr(self, "songs", []) + [item]
 
+    def history_add(self, title, url, path):
+        self.history = getattr(self, "history", []) + [(title, url, path)]
+
 
 def fake_youtube(folder, subtitles=None, categories=None):
     """Devolve uma classe que imita o YoutubeDL para um vídeo «Teste»."""
@@ -224,6 +227,100 @@ class EmbedSubtitles(unittest.TestCase):
         downloader.embed_subtitles(video, srt, "und", "Letra")  # guardar outra vez
         self.assertEqual(downloader._subtitle_names(video), ["Transcrição", "Letra"])
         self.assertEqual(os.listdir(folder).count("v.legendas.tmp.mp4"), 0)
+
+
+class Excerpt(unittest.TestCase):
+    """Descarregar só um pedaço do vídeo."""
+
+    def test_tempos(self):
+        self.assertEqual(downloader.parse_time("80"), 80)
+        self.assertEqual(downloader.parse_time("1:20"), 80)
+        self.assertEqual(downloader.parse_time(" 1:02:03 "), 3723)
+        self.assertIsNone(downloader.parse_time(""))
+        for wrong in ("1:75", "abc", "1:2:3:4", "-5", "1,5"):
+            with self.assertRaises(ValueError):
+                downloader.parse_time(wrong)
+
+    def test_excerto(self):
+        self.assertIsNone(downloader.parse_excerpt("", ""))
+        self.assertEqual(downloader.parse_excerpt("1:20", "2:05"), (80, 125))
+        self.assertEqual(downloader.parse_excerpt("", "30"), (0, 30))       # do início
+        self.assertEqual(downloader.parse_excerpt("1:00", ""), (60, None))  # até ao fim
+        with self.assertRaises(downloader.FriendlyError):
+            downloader.parse_excerpt("2:00", "1:00")  # fim antes do início
+        with self.assertRaises(downloader.FriendlyError):
+            downloader.parse_excerpt("1:7x", "")
+
+    def test_rotulos(self):
+        self.assertEqual(downloader.excerpt_label((80, 125)), "1:20–2:05")
+        self.assertEqual(downloader.excerpt_label((80, 125), for_file=True), "1m20s-2m05s")
+        self.assertEqual(downloader.excerpt_label((3723, None), for_file=True), "1h02m03s-fim")
+
+    def test_opcoes_do_yt_dlp(self):
+        job = make_job(tempfile.mkdtemp(), FakeUi(), excerpt=(80, 125))
+        opts = job._video_options(overwrite=False)
+        self.assertTrue(opts["force_keyframes_at_cuts"])
+        self.assertIn("(1m20s-2m05s).%(ext)s", opts["outtmpl"])
+        ranges = list(opts["download_ranges"]({}, None))
+        self.assertEqual((ranges[0]["start_time"], ranges[0]["end_time"]), (80, 125))
+        # Sem excerto, nada disto aparece.
+        self.assertNotIn("download_ranges", make_job(tempfile.mkdtemp(), FakeUi())._video_options(False))
+
+    def test_musica_com_excerto_sem_letra_e_no_historico(self):
+        folder, ui = tempfile.mkdtemp(), FakeUi()
+        with mock.patch.object(downloader, "_youtube_dl", fake_youtube(folder, categories=["Music"])), \
+             mock.patch.object(downloader, "has_ffmpeg", return_value=True):
+            make_job(folder, ui, excerpt=(10, 20))._run()
+        self.assertFalse(getattr(ui, "songs", []))  # sem janela Letra
+        self.assertTrue(any("Excerto 0:10–0:20" in l for l in ui.lines))
+        title, url, path = ui.history[0]
+        self.assertEqual((title, url), ("Teste", "https://youtu.be/abc"))
+        self.assertTrue(path.endswith("Teste (0m10s-0m20s).mp4"))
+
+
+class History(unittest.TestCase):
+    """Histórico em historico.json (numa pasta temporária, nunca a real)."""
+
+    def setUp(self):
+        from app import history
+        self.history = history
+        patcher = mock.patch.dict(os.environ, {"APPDATA": tempfile.mkdtemp()})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_acrescenta_no_inicio_e_limpa(self):
+        self.history.add("A", "https://youtu.be/a", "C:/a.mp4")
+        self.history.add("B", "https://youtu.be/b", "C:/b.mp4")
+        self.assertEqual([e["title"] for e in self.history.load()], ["B", "A"])
+        self.history.clear()
+        self.assertEqual(self.history.load(), [])
+
+    def test_limite_de_entradas(self):
+        with mock.patch.object(self.history, "MAX_ENTRIES", 3):
+            for n in range(5):
+                self.history.add(str(n), "u", "p")
+        self.assertEqual([e["title"] for e in self.history.load()], ["4", "3", "2"])
+
+    def test_ficheiro_estragado(self):
+        with open(self.history.history_file(), "w", encoding="utf-8") as f:
+            f.write("{ isto não é JSON")
+        self.assertEqual(self.history.load(), [])
+        with open(self.history.history_file(), "w", encoding="utf-8") as f:
+            f.write('[{"title": "sem os outros campos"}, 5]')
+        self.assertEqual(self.history.load(), [])
+
+
+class AutoPaste(unittest.TestCase):
+    def test_links_do_youtube_no_texto(self):
+        from app.gui import youtube_links
+        text = ("vê isto https://www.youtube.com/watch?v=abc123&list=X e também\n"
+                "https://youtu.be/xyz https://music.youtube.com/watch?v=m1 "
+                "https://exemplo.pt/video https://youtu.be/xyz")
+        self.assertEqual(youtube_links(text), ["https://www.youtube.com/watch?v=abc123&list=X",
+                                               "https://youtu.be/xyz",
+                                               "https://music.youtube.com/watch?v=m1"])
+        self.assertEqual(youtube_links("só texto"), [])
+        self.assertEqual(youtube_links(None), [])
 
 
 class InstallTools(unittest.TestCase):

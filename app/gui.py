@@ -12,6 +12,7 @@ from tkinter import filedialog, messagebox
 import customtkinter as ctk
 
 from app import downloader
+from app import history
 from app import style
 from app import transcript
 from app import transcricao_local
@@ -42,6 +43,14 @@ WINDOW_WIDTH = 780
 LINKS_MIN_LINES, LINKS_MAX_LINES = 2, 6   # a caixa de links cresce entre estes limites
 LOG_LINES = 3                             # altura do registo (depois tem scroll)
 FOLDER_SUMMARY_MAX = 40                   # caminhos maiores mostram só a pasta final
+
+# Links do YouTube dentro de um texto copiado (youtube.com, youtu.be, music.youtube.com…).
+YOUTUBE_LINK = re.compile(r"https?://(?:[\w-]+\.)?(?:youtube\.com|youtu\.be)/[^\s\"'<>]+", re.I)
+
+
+def youtube_links(text):
+    """Devolve os links do YouTube que há no texto, sem repetidos e pela ordem."""
+    return list(dict.fromkeys(YOUTUBE_LINK.findall(text or "")))
 
 
 # --------------------------------------------------------------------------
@@ -116,6 +125,9 @@ class _UiBridge:
 
     def lyrics_candidate(self, item):
         self.q.put(("lyrics_candidate", item))
+
+    def history_add(self, title, url, path):
+        self.q.put(("history_add", title, url, path))
 
     def ask_overwrite(self, paths):
         if self.overwrite_choice is not None:
@@ -192,6 +204,7 @@ class App(ctk.CTk):
         self.last_file = None        # último ficheiro criado (para "Mostrar na pasta")
         self.lyrics_items = []       # músicas à espera da janela "Letra"
         self._links_lines = LINKS_MIN_LINES
+        self._last_auto_paste = None  # texto já colado sozinho (não volta a colá-lo)
 
         self._build_widgets()
         self._update_mode()
@@ -202,6 +215,9 @@ class App(ctk.CTk):
         self.protocol("WM_DELETE_WINDOW", self._on_close)
         self.after(100, self._poll_queue)
         self.after(400, self._check_tools)
+        # Colar sozinho os links copiados: ao abrir e sempre que se volta à janela.
+        self.after(600, self._auto_paste)
+        self.bind("<FocusIn>", lambda _e: self._auto_paste())
         # O yt-dlp carrega numa thread depois de a janela abrir (arranque mais rápido).
         threading.Thread(target=lambda: self.queue.put(("version", downloader.preload())),
                          daemon=True).start()
@@ -217,8 +233,18 @@ class App(ctk.CTk):
         links = ctk.CTkFrame(self)
         links.grid(row=0, column=0, sticky="ew", padx=P, pady=(P, 0))
         links.grid_columnconfigure(0, weight=1)
-        ctk.CTkLabel(links, text="Links (um por linha)").grid(
-            row=0, column=0, sticky="w", padx=C, pady=(C - 4, 0))
+        title = ctk.CTkFrame(links, **plain)
+        title.grid(row=0, column=0, sticky="w", padx=C, pady=(C - 4, 0))
+        ctk.CTkLabel(title, text="Links (um por linha)").pack(side="left")
+        # Ao lado do título, porque é sobre a caixa de links: colar sozinho o que copiares.
+        self.auto_paste_var = tk.BooleanVar(value=self.settings["auto_paste"])
+        paste_check = ctk.CTkCheckBox(title, text="colar sozinho ao copiar", variable=self.auto_paste_var,
+                                      command=self._save, checkbox_width=18, checkbox_height=18,
+                                      text_color=style.muted())
+        paste_check.pack(side="left", padx=(16, 0))
+        style.Tooltip(paste_check,
+                      "Se a caixa estiver vazia e tiveres links do YouTube copiados,\n"
+                      "a app cola-os sozinha ao abrir ou quando voltas à janela.")
         # Links de playlist: só o vídeo do link, ou a playlist toda.
         self.playlist_var = tk.StringVar(
             value=PLAYLIST_ALL if self.settings["playlist"] else PLAYLIST_ONE)
@@ -272,7 +298,7 @@ class App(ctk.CTk):
         style.Tooltip(language_menu, "Automático: a transcrição fica no idioma falado no vídeo.\n"
                                      "Escolhe outro idioma para uma tradução do YouTube.")
 
-        # "Mais opções" (recolhível): pasta de destino e extras
+        # "Mais opções" (recolhível): pasta de destino, excerto e extras
         more = ctk.CTkFrame(self)
         more.grid(row=2, column=0, sticky="ew", **card)
         more.grid_columnconfigure(0, weight=1)
@@ -282,28 +308,52 @@ class App(ctk.CTk):
         self.more_tip = style.Tooltip(self.more_btn)
         self.more_body = ctk.CTkFrame(more, **plain)
 
-        folder = ctk.CTkFrame(self.more_body, **plain)
-        folder.pack(fill="x", padx=C - 3, pady=(2, 12))
-        folder.grid_columnconfigure(1, weight=1)
-        ctk.CTkLabel(folder, text="Pasta:").grid(row=0, column=0, padx=(0, 8))
+        # Uma grelha: rótulos à esquerda (Pasta, Excerto, Extras), alinhados, e o
+        # conteúdo de cada linha à direita, todo a começar na mesma coluna.
+        grid = ctk.CTkFrame(self.more_body, **plain)
+        grid.pack(fill="x", padx=C - 3, pady=(2, C - 10))
+        grid.grid_columnconfigure(1, weight=1)
+        row_gap = {"pady": (0, 12)}
+
+        ctk.CTkLabel(grid, text="Pasta:").grid(row=0, column=0, sticky="w", padx=(0, 12), **row_gap)
+        folder = ctk.CTkFrame(grid, **plain)
+        folder.grid(row=0, column=1, sticky="ew", **row_gap)
+        folder.grid_columnconfigure(0, weight=1)
         self.folder_var = tk.StringVar(value=self.settings["folder"])
         self.folder_var.trace_add("write", lambda *_: self._update_more_header())
-        ctk.CTkEntry(folder, textvariable=self.folder_var).grid(row=0, column=1, sticky="ew")
+        ctk.CTkEntry(folder, textvariable=self.folder_var).grid(row=0, column=0, sticky="ew")
         style.secondary_button(folder, text="Alterar", width=88,
-                               command=self._choose_folder).grid(row=0, column=2, padx=8)
+                               command=self._choose_folder).grid(row=0, column=1, padx=8)
         style.secondary_button(folder, text="Abrir pasta", width=104,
-                               command=self._open_folder).grid(row=0, column=3)
+                               command=self._open_folder).grid(row=0, column=2)
 
-        extras = ctk.CTkFrame(self.more_body, **plain)
-        extras.pack(fill="x", padx=C - 3, pady=(0, C - 10))
-        ctk.CTkLabel(extras, text="Extras:").grid(row=0, column=0, sticky="w", padx=(0, 10))
+        # Excerto: só um pedaço do vídeo. Não fica guardado (apaga-se ao fechar a app).
+        ctk.CTkLabel(grid, text="Excerto:").grid(row=1, column=0, sticky="w", padx=(0, 12), **row_gap)
+        excerpt = ctk.CTkFrame(grid, **plain)
+        excerpt.grid(row=1, column=1, sticky="w", **row_gap)
+        self.excerpt_start_var = tk.StringVar()
+        self.excerpt_end_var = tk.StringVar()
+        for var in (self.excerpt_start_var, self.excerpt_end_var):
+            var.trace_add("write", lambda *_: self._update_more_header())
+        ctk.CTkLabel(excerpt, text="de").pack(side="left", padx=(0, 8))
+        ctk.CTkEntry(excerpt, textvariable=self.excerpt_start_var, width=80,
+                     placeholder_text="1:20").pack(side="left")
+        ctk.CTkLabel(excerpt, text="a").pack(side="left", padx=8)
+        ctk.CTkEntry(excerpt, textvariable=self.excerpt_end_var, width=80,
+                     placeholder_text="2:05").pack(side="left")
+        ctk.CTkLabel(excerpt, text="vazio = vídeo inteiro", text_color=style.muted()).pack(
+            side="left", padx=(12, 0))
+
+        ctk.CTkLabel(grid, text="Extras:").grid(row=2, column=0, sticky="w", padx=(0, 12))
+        extras = ctk.CTkFrame(grid, **plain)
+        extras.grid(row=2, column=1, sticky="w")
         self.extra_review_var = tk.BooleanVar(value=self.settings["extra_review"])
         self.extra_embed_var = tk.BooleanVar(value=self.settings["extra_embed"])
         ctk.CTkSwitch(extras, text="Revisão da transcrição", variable=self.extra_review_var,
-                      command=self._update_extras).grid(row=0, column=1, sticky="w", padx=(0, 16))
+                      command=self._update_extras).pack(side="left", padx=(0, 16))
         embed_switch = ctk.CTkSwitch(extras, text="Legendas dentro do vídeo",
                                      variable=self.extra_embed_var, command=self._update_extras)
-        embed_switch.grid(row=0, column=2, sticky="w")
+        embed_switch.pack(side="left")
         style.Tooltip(embed_switch,
                       "Põe a transcrição e a letra sincronizada dentro do .mp4, como faixas\n"
                       "de legendas (no VLC: menu Legendas). Os ficheiros soltos continuam a ser gravados.")
@@ -311,8 +361,8 @@ class App(ctk.CTk):
         auto_text = "Automático: nas músicas, a app procura a letra no fim."
         if transcricao_local.is_available():
             auto_text += "\nOs outros vídeos sem legendas são transcritos no PC."
-        ctk.CTkLabel(extras, text=auto_text, text_color=style.muted(), anchor="w",
-                     justify="left").grid(row=1, column=1, columnspan=2, sticky="w", pady=(8, 0))
+        ctk.CTkLabel(grid, text=auto_text, text_color=style.muted(), anchor="w",
+                     justify="left").grid(row=3, column=1, sticky="w", pady=(8, 0))
 
         # Botão principal (o único com a cor de destaque) e Cancelar
         actions = ctk.CTkFrame(self, **plain)
@@ -357,12 +407,14 @@ class App(ctk.CTk):
         self.version_label = ctk.CTkLabel(footer, text="yt-dlp …",  # a versão chega do preload
                                           text_color=style.muted())
         self.version_label.grid(row=0, column=1, padx=12, sticky="w")
+        style.secondary_button(footer, text="Histórico…", width=110,
+                               command=self._open_history).grid(row=0, column=2)
         # Só aparece com o extra "Revisão da transcrição" ligado (ver _update_extras).
         self.review_btn = style.secondary_button(footer, text="Rever transcrição…", width=150,
                                                  command=self._open_review)
         self.dark_var = tk.BooleanVar(value=self.settings["dark_mode"])
         ctk.CTkSwitch(footer, text="Tema escuro", variable=self.dark_var,
-                      command=self._toggle_theme).grid(row=0, column=3, padx=(12, 0))
+                      command=self._toggle_theme).grid(row=0, column=4, padx=(12, 0))
 
     # ----- tamanho da janela -----
 
@@ -408,6 +460,47 @@ class App(ctk.CTk):
     def _clear_links(self):
         self.links_box.delete("1.0", "end")
         self._resize_links()
+
+    def _auto_paste(self):
+        """Cola os links do YouTube copiados, se a caixa estiver vazia.
+        O mesmo texto copiado só é colado uma vez (se o apagares, não volta)."""
+        if not self.auto_paste_var.get() or self.links_box.get("1.0", "end").strip():
+            return
+        try:
+            text = self.clipboard_get()
+        except tk.TclError:
+            return  # clipboard vazio ou sem texto
+        links = youtube_links(text)
+        if not links or text == self._last_auto_paste:
+            return
+        self._last_auto_paste = text
+        self.links_box.insert("1.0", "\n".join(links))
+        self._resize_links()
+        self.status_label.configure(text="Link colado da área de transferência."
+                                    if len(links) == 1 else
+                                    f"{len(links)} links colados da área de transferência.")
+
+    def _open_history(self):
+        from app.history_window import HistoryWindow  # só carrega quando é usado
+        HistoryWindow(self, self._download_again)
+
+    def _download_again(self, url):
+        """Do histórico: põe o link na caixa de links (no fim, se já houver outros)."""
+        current = self.links_box.get("1.0", "end").strip()
+        self.links_box.insert("end", ("\n" if current else "") + url)
+        self._resize_links()
+        self.status_label.configure(text="Link do histórico na caixa. Carrega em Descarregar.")
+        self.lift()
+        self.focus_force()
+
+    def _excerpt_text(self):
+        """O excerto escrito, para o título de "Mais opções" ("" se vazio ou inválido)."""
+        try:
+            excerpt = downloader.parse_excerpt(self.excerpt_start_var.get(),
+                                               self.excerpt_end_var.get())
+        except downloader.FriendlyError:
+            return ""
+        return f"Excerto {downloader.excerpt_label(excerpt)}" if excerpt else ""
 
     def _choose_folder(self):
         chosen = filedialog.askdirectory(initialdir=self.folder_var.get() or None,
@@ -481,17 +574,20 @@ class App(ctk.CTk):
             shown = os.path.basename(os.path.normpath(path)) or path
         else:
             shown = path
+        # O excerto aparece sempre no título, para não ficar esquecido.
+        excerpt = getattr(self, "excerpt_start_var", None) and self._excerpt_text()
+        excerpt = f"   ·   {excerpt}" if excerpt else ""
         if is_open:
-            self.more_btn.configure(text="▾   Mais opções")
+            self.more_btn.configure(text=f"▾   Mais opções{excerpt}")
             self.more_tip.set_text("")
         else:
-            self.more_btn.configure(text=f"▸   Mais opções   ·   Pasta: {shown}")
+            self.more_btn.configure(text=f"▸   Mais opções   ·   Pasta: {shown}{excerpt}")
             self.more_tip.set_text(path)
 
     def _update_extras(self):
         """O botão "Rever transcrição…" (no rodapé) só aparece com o extra ligado."""
         if self.extra_review_var.get():
-            self.review_btn.grid(row=0, column=2)
+            self.review_btn.grid(row=0, column=3, padx=(10, 0))
         else:
             self.review_btn.grid_remove()
         self._save()
@@ -545,9 +641,17 @@ class App(ctk.CTk):
         except OSError:
             messagebox.showerror("Pasta inválida", f"Não consigo usar a pasta:\n{folder}")
             return
+        mode = self.mode_var.get()
+        try:
+            excerpt = downloader.parse_excerpt(self.excerpt_start_var.get(),
+                                               self.excerpt_end_var.get())
+        except downloader.FriendlyError as e:
+            messagebox.showerror("Excerto", str(e))
+            return
+        if mode == MODE_TEXT:
+            excerpt = None  # em "Só transcrição" não há vídeo para cortar
         self._save()
 
-        mode = self.mode_var.get()
         self._set_busy(True, downloading=True)
         self._clear_log()
         self._set_progress(0)
@@ -565,7 +669,8 @@ class App(ctk.CTk):
             playlist=self.playlist_var.get() == PLAYLIST_ALL,
             whisper=transcricao_local.is_available(),  # automático: vídeos sem legendas
             embed=self.extra_embed_var.get(),
-            music_mode=music)  # no modo Música, todos os links são tratados como músicas
+            music_mode=music,  # no modo Música, todos os links são tratados como músicas
+            excerpt=excerpt)
         self.job.start()
 
     def _cancel_download(self):
@@ -629,6 +734,8 @@ class App(ctk.CTk):
             self.last_file = args[0]
         elif kind == "lyrics_candidate":
             self.lyrics_items.append(args[0])
+        elif kind == "history_add":
+            history.add(*args)
         elif kind == "version":
             self.version_label.configure(text=f"yt-dlp {args[0]}")
         elif kind == "update_done":
@@ -733,6 +840,7 @@ class App(ctk.CTk):
             "dark_mode": self.dark_var.get(),
             "extra_review": self.extra_review_var.get(),
             "extra_embed": self.extra_embed_var.get(),
+            "auto_paste": self.auto_paste_var.get(),
             "playlist": self.playlist_var.get() == PLAYLIST_ALL,
             "more_options": self.more_var.get(),
         })

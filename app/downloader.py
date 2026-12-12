@@ -11,6 +11,7 @@ thread de download:
     ui.file_saved(caminho)              -> vídeo/MP3 criado (para "Mostrar na pasta")
     ui.transcript_saved(caminho_txt)    -> última transcrição criada
     ui.lyrics_candidate(dados)          -> música descarregada (para a janela "Letra")
+    ui.history_add(título, link, caminho) -> download concluído (para o histórico)
 """
 
 import collections
@@ -119,6 +120,59 @@ def open_install_window(missing):
     # Tudo o que vem depois de "cmd /c" corre nessa janela; "&" separa os passos.
     subprocess.Popen("cmd /c " + " & ".join(steps),
                      creationflags=subprocess.CREATE_NEW_CONSOLE)
+
+
+# --------------------------------------------------------------------------
+# Excerto (descarregar só um pedaço do vídeo)
+# --------------------------------------------------------------------------
+
+def parse_time(text):
+    """Converte "80", "1:20" ou "1:02:03" em segundos. Vazio -> None.
+    Lança ValueError se o texto não for um tempo válido."""
+    text = text.strip()
+    if not text:
+        return None
+    # Horas e minutos livres; minutos e segundos depois de ":" vão de 0 a 59.
+    if not re.fullmatch(r"\d+(:[0-5]?\d){0,2}", text):
+        raise ValueError(text)
+    seconds = 0
+    for part in text.split(":"):
+        seconds = seconds * 60 + int(part)
+    return seconds
+
+
+def parse_excerpt(start_text, end_text):
+    """Lê os campos "de" e "a" do excerto. Devolve (início, fim) em segundos,
+    com fim = None para "até ao fim", ou None se os dois estiverem vazios.
+    Lança FriendlyError com a explicação se algum estiver mal escrito."""
+    try:
+        start, end = parse_time(start_text), parse_time(end_text)
+    except ValueError as e:
+        raise FriendlyError(f"Tempo do excerto inválido: «{e}». "
+                            "Escreve, por exemplo, 80, 1:20 ou 1:02:03.")
+    if start is None and end is None:
+        return None
+    start = start or 0
+    if end is not None and end <= start:
+        raise FriendlyError("No excerto, o fim tem de vir depois do início.")
+    return start, end
+
+
+def format_time(seconds, sep=":"):
+    """80 -> "1:20" (ou "1m20s" com sep="m", para nomes de ficheiros)."""
+    minutes, secs = divmod(int(seconds), 60)
+    hours, minutes = divmod(minutes, 60)
+    if sep == "m":
+        return f"{hours}h{minutes:02}m{secs:02}s" if hours else f"{minutes}m{secs:02}s"
+    return f"{hours}:{minutes:02}:{secs:02}" if hours else f"{minutes}:{secs:02}"
+
+
+def excerpt_label(excerpt, for_file=False):
+    """(80, 125) -> "1:20–2:05", ou "1m20s-2m05s" para pôr no nome do ficheiro."""
+    start, end = excerpt
+    if for_file:
+        return f"{format_time(start, 'm')}-{format_time(end, 'm') if end is not None else 'fim'}"
+    return f"{format_time(start)}–{format_time(end) if end is not None else 'fim'}"
 
 
 def ytdlp_version():
@@ -276,7 +330,7 @@ class DownloadJob:
 
     def __init__(self, urls, folder, quality, transcript_on, only_transcript, language, ui,
                  lyrics=True, playlist=False, whisper=True, embed=False,
-                 music_mode=False):
+                 music_mode=False, excerpt=None):
         # Fila de links: a janela pode acrescentar mais durante o download (add_urls).
         self._pending = collections.deque(dict.fromkeys(urls))
         self._seen = set(self._pending)
@@ -288,7 +342,12 @@ class DownloadJob:
         self.playlist = playlist  # True = "Playlist inteira"; False = "Só este vídeo"
         self.embed = embed      # extra "Legendas dentro do vídeo"
         self.music_mode = music_mode  # modo "Música (MP3)": todos os links são músicas
+        # Excerto: (início, fim) em segundos, ou None para o vídeo inteiro.
+        # Com excerto, os tempos da letra e das legendas não batiam certo com o
+        # pedaço, por isso não há janela "Letra" nem legendas dentro do vídeo.
+        self.excerpt = excerpt
         self._current_media = None  # vídeo/MP3 do link atual (para as legendas no MP4)
+        self._last_txt = None       # última transcrição do link atual (para o histórico)
         self.folder = folder
         self.quality = QUALITIES[quality]
         self.want_video = not only_transcript
@@ -351,6 +410,15 @@ class DownloadJob:
                     {"key": "FFmpegMetadata", "add_metadata": True},
                     {"key": "EmbedThumbnail"},
                 ]
+        if self.excerpt:
+            from yt_dlp.utils import download_range_func
+            start, end = self.excerpt
+            opts["download_ranges"] = download_range_func(
+                None, [(start, end if end is not None else float("inf"))])
+            opts["force_keyframes_at_cuts"] = True  # corte certo ao segundo (mais lento)
+            # O intervalo vai no nome, para não substituir o vídeo inteiro.
+            label = excerpt_label(self.excerpt, for_file=True)
+            opts["outtmpl"] = os.path.join(self.folder, f"%(title)s ({label}).%(ext)s")
         return opts
 
     def _transcript_options(self, track, overwrite):
@@ -440,6 +508,9 @@ class DownloadJob:
     def _run(self):
         ok = done = 0
         cancelled = False
+        if self.excerpt and self.want_video:
+            self.ui.log(f"✂ Excerto {excerpt_label(self.excerpt)}: sem janela Letra nem legendas "
+                        "dentro do vídeo; as transcrições são do vídeo inteiro.")
         while True:
             if self._cancel.is_set():
                 with self._lock:
@@ -480,6 +551,9 @@ class DownloadJob:
             raise FriendlyError("Link inválido: tem de começar por http:// ou https://")
         if self.want_video and self.quality == "audio" and not has_ffmpeg():
             raise FriendlyError("A conversão para MP3 precisa do ffmpeg, que não foi encontrado.")
+        if self.want_video and self.excerpt and not has_ffmpeg():
+            raise FriendlyError("Para descarregar só um excerto é preciso o ffmpeg, que não foi encontrado.")
+        self._last_txt = None
 
         self._phase = "info"
         self.ui.status(f"{prefix}A obter informação do vídeo…")
@@ -497,11 +571,17 @@ class DownloadJob:
         self._current_base = base
         title = info.get("title", url)
 
+        if self.want_video and self.excerpt and info.get("duration") \
+                and self.excerpt[0] >= info["duration"]:
+            raise FriendlyError(f"O excerto começa depois do fim do vídeo "
+                                f"(o vídeo tem {format_time(info['duration'])}).")
+
         # Caminhos finais que vamos criar.
         media = None
         if self.want_video:
             ext = "mp3" if self.quality == "audio" else info.get("ext", "mp4")
-            media = f"{base}.{ext}"
+            label = f" ({excerpt_label(self.excerpt, for_file=True)})" if self.excerpt else ""
+            media = f"{base}{label}.{ext}"
         self._current_media = media
         reason = "modo Música" if self.music_mode else lyrics.music_reason(info)
         music = reason is not None
@@ -565,7 +645,7 @@ class DownloadJob:
                 ydl.process_ie_result(info, download=True)
             self.ui.log(f"{prefix}✓ {os.path.basename(media)}")
             self.ui.file_saved(media)
-            if self.lyrics and music:
+            if self.lyrics and music and not self.excerpt:
                 # Dados para a janela "Letra", que abre no fim de todos os downloads.
                 keys = ("title", "artist", "artists", "track", "categories", "uploader",
                         "channel", "description", "duration")
@@ -581,6 +661,10 @@ class DownloadJob:
             transcript_ok = self._download_transcript(info, track, base, overwrite, prefix)
         elif use_whisper:
             transcript_ok = self._transcribe_locally(info, base, prefix)
+
+        saved = media if do_video else (self._last_txt if transcript_ok else None)
+        if saved:
+            self.ui.history_add(title, url, saved)
         return do_video or transcript_ok
 
     # ----- extras: legendas dentro do MP4 e transcrição no PC -----
@@ -588,8 +672,8 @@ class DownloadJob:
     def _embed(self, subtitle_path, lang, name, prefix):
         """Extra "Legendas dentro do vídeo": põe a faixa no MP4 deste link."""
         media = self._current_media
-        if not (self.embed and media and os.path.exists(media)):
-            return
+        if not (self.embed and media and os.path.exists(media)) or self.excerpt:
+            return  # com excerto, os tempos das legendas não batiam certo com o pedaço
         if not media.lower().endswith(".mp4"):
             self.ui.log(f"{prefix}    (as legendas só vão para dentro de vídeos .mp4)")
             return
@@ -605,7 +689,8 @@ class DownloadJob:
 
     def _audio_for_whisper(self, info, base):
         """Ficheiro de áudio/vídeo para o Whisper ouvir. Devolve (caminho, temporário?)."""
-        if self._current_media and os.path.exists(self._current_media):
+        # Com excerto, o ficheiro só tem um pedaço: ouve-se o áudio do vídeo inteiro.
+        if self._current_media and os.path.exists(self._current_media) and not self.excerpt:
             return self._current_media, False
         # "Só transcrição": descarrega só o áudio, para uma pasta temporária.
         self._phase = "video"
@@ -667,6 +752,7 @@ class DownloadJob:
         os.replace(temp_srt, srt_path)
         transcript.write_text_file(srt_path, txt_path)
         self.ui.transcript_saved(txt_path)
+        self._last_txt = txt_path
         minutes = (time.time() - start) / 60
         self.ui.log(f"{prefix}✓ Transcrição: feita no PC ({detected}, {minutes:.1f} min)")
         self.ui.log("    Nota: é automática, pode ter erros.")
@@ -696,6 +782,7 @@ class DownloadJob:
             return False
         transcript.write_text_file(sub_path, f"{base}.{key}.txt")
         self.ui.transcript_saved(f"{base}.{key}.txt")
+        self._last_txt = f"{base}.{key}.txt"
 
         note = " (sem ffmpeg ficou em .vtt)" if sub_path == vtt_path else ""
         self.ui.log(f"{prefix}✓ Transcrição: {track['label']}{note}")

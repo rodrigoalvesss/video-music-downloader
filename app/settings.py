@@ -39,6 +39,8 @@ def app_dir():
 
 
 APP_NAME = "Video & Music Downloader"   # nome que se vê (janela, README)
+APP_VERSION = "1.3.0"                    # mudar a cada Release nova no GitHub
+GITHUB_REPO = "rodrigoalvesss/video-music-downloader"
 CONFIG_FOLDER = "VideoMusicDownloader"   # pasta em %APPDATA%
 OLD_CONFIG_FOLDER = "DescarregadorVideos"  # nome antigo da app
 

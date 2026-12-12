@@ -356,6 +356,38 @@ class UpdateYtdlp(unittest.TestCase):
         self.assertIn("Já tens a versão mais recente", message)
 
 
+class NewAppRelease(unittest.TestCase):
+    """Aviso de versão nova da app (o GitHub é falso: nada vai à internet)."""
+
+    def check(self, current, answer=None, error=None):
+        import io
+        import json
+
+        def fake_urlopen(request, timeout=None):
+            if error:
+                raise error
+            self.url = request.full_url
+            return io.BytesIO(json.dumps(answer).encode())
+
+        with mock.patch("urllib.request.urlopen", fake_urlopen):
+            return downloader.newer_app_release(current)
+
+    def test_ha_versao_nova(self):
+        page = "https://github.com/x/y/releases/tag/v1.4.0"
+        self.assertEqual(self.check("1.3.0", {"tag_name": "v1.4.0", "html_url": page}),
+                         ("1.4.0", page))
+        self.assertTrue(self.url.endswith("/releases/latest"))
+
+    def test_mesma_versao_ou_mais_antiga(self):
+        self.assertIsNone(self.check("1.3.0", {"tag_name": "v1.3.0", "html_url": "u"}))
+        self.assertIsNone(self.check("1.3.0", {"tag_name": "v1.2.1", "html_url": "u"}))
+        self.assertIsNone(self.check("1.10.0", {"tag_name": "v1.9.0", "html_url": "u"}))
+
+    def test_sem_resposta_ou_resposta_estranha(self):
+        self.assertIsNone(self.check("1.3.0", error=OSError("sem internet")))
+        self.assertIsNone(self.check("1.3.0", {"message": "Not Found"}))
+
+
 class InstallTools(unittest.TestCase):
     """Oferta para instalar o ffmpeg e o Deno (nada é instalado nestes testes)."""
 

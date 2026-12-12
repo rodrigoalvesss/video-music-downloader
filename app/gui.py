@@ -16,7 +16,7 @@ from app import history
 from app import style
 from app import transcript
 from app import transcricao_local
-from app.settings import APP_NAME, flash_taskbar, load_settings, save_settings, set_window_icon
+from app.settings import APP_NAME, APP_VERSION, flash_taskbar, load_settings, save_settings, set_window_icon
 
 # Idiomas do menu de transcrição -> código usado nas legendas do YouTube.
 LANGUAGES = {
@@ -205,6 +205,8 @@ class App(ctk.CTk):
         self.lyrics_items = []       # músicas à espera da janela "Letra"
         self._links_lines = LINKS_MIN_LINES
         self._last_auto_paste = None  # texto já colado sozinho (não volta a colá-lo)
+        self._ytdlp_version = "…"     # chega do preload, numa thread
+        self._new_release = None      # (versão, link) se houver uma Release mais nova
 
         self._build_widgets()
         self._update_mode()
@@ -221,6 +223,9 @@ class App(ctk.CTk):
         # O yt-dlp carrega numa thread depois de a janela abrir (arranque mais rápido).
         threading.Thread(target=lambda: self.queue.put(("version", downloader.preload())),
                          daemon=True).start()
+        # Há uma versão nova da app no GitHub? (sem resposta, não mostra nada)
+        threading.Thread(target=lambda: self.queue.put(
+            ("new_release", downloader.newer_app_release(APP_VERSION))), daemon=True).start()
 
     # ----- construção da interface -----
 
@@ -404,9 +409,13 @@ class App(ctk.CTk):
         self.update_btn = style.secondary_button(footer, text="Atualizar yt-dlp", width=140,
                                                  command=self._update_ytdlp)
         self.update_btn.grid(row=0, column=0)
-        self.version_label = ctk.CTkLabel(footer, text="yt-dlp …",  # a versão chega do preload
-                                          text_color=style.muted())
+        # Versões da app e do yt-dlp. Se houver uma Release nova no GitHub, passa a
+        # ser um aviso que se pode clicar (ver _update_version_label).
+        self.version_label = ctk.CTkLabel(footer, text="", text_color=style.muted())
         self.version_label.grid(row=0, column=1, padx=12, sticky="w")
+        self.version_label.bind("<Button-1>", lambda _e: self._open_new_release())
+        self.version_tip = style.Tooltip(self.version_label)
+        self._update_version_label()
         style.secondary_button(footer, text="Histórico…", width=110,
                                command=self._open_history).grid(row=0, column=2)
         # Só aparece com o extra "Revisão da transcrição" ligado (ver _update_extras).
@@ -479,6 +488,23 @@ class App(ctk.CTk):
         self.status_label.configure(text="Link colado da área de transferência."
                                     if len(links) == 1 else
                                     f"{len(links)} links colados da área de transferência.")
+
+    def _update_version_label(self):
+        """Rodapé: "v1.3.0 · yt-dlp …", ou o aviso de versão nova (na cor de destaque)."""
+        versions = f"v{APP_VERSION} · yt-dlp {self._ytdlp_version}"
+        if self._new_release:
+            self.version_label.configure(text=f"Versão nova disponível: {self._new_release[0]}",
+                                         text_color=style.accent_text(), cursor="hand2")
+            self.version_tip.set_text(f"Tens a {versions}.\nClica para abrir a página da "
+                                      "Release no browser.")
+        else:
+            self.version_label.configure(text=versions, text_color=style.muted(), cursor="")
+            self.version_tip.set_text("")
+
+    def _open_new_release(self):
+        if self._new_release:
+            import webbrowser
+            webbrowser.open(self._new_release[1])
 
     def _open_history(self):
         from app.history_window import HistoryWindow  # só carrega quando é usado
@@ -737,7 +763,11 @@ class App(ctk.CTk):
         elif kind == "history_add":
             history.add(*args)
         elif kind == "version":
-            self.version_label.configure(text=f"yt-dlp {args[0]}")
+            self._ytdlp_version = args[0]
+            self._update_version_label()
+        elif kind == "new_release":
+            self._new_release = args[0]  # (versão, link) ou None
+            self._update_version_label()
         elif kind == "update_done":
             ok, message = args
             self._set_busy(False)

@@ -72,6 +72,12 @@ def muted():
     return ThemeManager.theme.get("App", {}).get("muted_text", ["gray45", "gray60"])
 
 
+def accent_text():
+    """Cor de texto de destaque (ex.: o aviso de versão nova, que se pode clicar).
+    Mais clara no tema escuro, para se ler bem sobre o fundo."""
+    return ThemeManager.theme.get("App", {}).get("accent_text", ["#1F6AA5", "#6CB4EE"])
+
+
 # ----- botões -----
 
 def _button(role, master, **kw):

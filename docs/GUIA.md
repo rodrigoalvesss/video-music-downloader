@@ -10,7 +10,11 @@ Os detalhes que não cabem no [README](../README.md): o que a app faz sozinha, o
 - **Playlists:** em «Playlist inteira», o que já existe na pasta é saltado. Voltar a descarregar
   a mesma playlist só traz os vídeos novos.
 - **Mais opções:** a pasta de destino, o excerto e os extras.
-- **Atualizar yt-dlp** (no rodapé): quando o YouTube muda e os downloads começam a falhar.
+- **Atualizar yt-dlp** (no rodapé): quando o YouTube muda e os downloads começam a falhar. Se
+  já tiveres a versão mais recente, a app diz-te e não descarrega nada.
+- **Versão nova da app:** ao abrir, a app pergunta ao GitHub se há uma Release mais recente. Se
+  houver, o rodapé mostra «Versão nova disponível» (clica para abrir a página da Release). A app
+  não descarrega nem instala nada sozinha.
 
 ### Colar links automaticamente
 

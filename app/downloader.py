@@ -260,6 +260,28 @@ def latest_ytdlp_version():
         return None
 
 
+def newer_app_release(current):
+    """Pergunta ao GitHub qual é a Release mais recente da app.
+    Devolve (versão, link da página) se for mais nova do que `current`, senão None.
+    Sem internet ou sem resposta também devolve None (não é um erro a mostrar)."""
+    import json
+    import urllib.request
+    from app.settings import GITHUB_REPO
+    url = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
+    try:
+        request = urllib.request.Request(url, headers={"User-Agent": lyrics.USER_AGENT,
+                                                       "Accept": "application/vnd.github+json"})
+        with urllib.request.urlopen(request, timeout=10) as response:
+            data = json.load(response)
+        version = data["tag_name"].lstrip("vV")  # as etiquetas são "v1.3.0"
+        page = data["html_url"]
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return None
+    if _version_tuple(version) > _version_tuple(current):
+        return version, page
+    return None
+
+
 def update_ytdlp():
     """Atualiza o yt-dlp com o pip, se houver versão nova. Devolve (sucesso, mensagem).
 

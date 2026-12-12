@@ -79,6 +79,48 @@ def has_deno():
     return shutil.which("deno") is not None
 
 
+# Programas externos de que a app precisa -> identificador no winget.
+WINGET_IDS = {"ffmpeg": "Gyan.FFmpeg", "Deno": "DenoLand.Deno"}
+
+
+def missing_tools():
+    """Lista os programas externos que faltam ("ffmpeg" e/ou "Deno")."""
+    missing = []
+    if not has_ffmpeg():
+        missing.append("ffmpeg")
+    if not has_deno():
+        missing.append("Deno")
+    return missing
+
+
+def has_winget():
+    """O winget vem com o Windows 10/11 atualizado; nos antigos pode faltar."""
+    return shutil.which("winget") is not None
+
+
+def install_commands(missing):
+    """Um comando "winget install" por cada programa em falta."""
+    return [f"winget install --id {WINGET_IDS[name]} -e" for name in missing]
+
+
+def open_install_window(missing):
+    """Abre uma janela de terminal visível que instala os programas em falta.
+
+    A janela fica à vista: o utilizador vê o que acontece e é ele quem responde
+    se o winget pedir para aceitar os termos ou o Windows pedir autorização.
+    No fim, a janela espera por uma tecla antes de fechar.
+    (Os textos do "echo" não têm acentos porque a consola pode não os mostrar.)
+    """
+    steps = ["echo A instalar: " + ", ".join(missing)]
+    steps += install_commands(missing)
+    steps += ["echo.",
+              "echo Fim. Se correu bem, fecha esta janela e volta a abrir a app.",
+              "pause"]
+    # Tudo o que vem depois de "cmd /c" corre nessa janela; "&" separa os passos.
+    subprocess.Popen("cmd /c " + " & ".join(steps),
+                     creationflags=subprocess.CREATE_NEW_CONSOLE)
+
+
 def ytdlp_version():
     from yt_dlp.version import __version__
     return __version__

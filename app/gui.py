@@ -668,22 +668,48 @@ class App(ctk.CTk):
 
     # ----- arranque, atualização e fecho -----
 
+    # Explicação de cada programa externo, para o aviso do arranque.
+    TOOL_PROBLEMS = {
+        "ffmpeg": ("• O ffmpeg não foi encontrado.\n"
+                   "  Sem ele, o vídeo e o áudio ficam em ficheiros separados e não é\n"
+                   "  possível converter para MP3."),
+        "Deno": ("• O Deno não foi encontrado.\n"
+                 "  O YouTube exige um runtime de JavaScript; sem ele podem faltar\n"
+                 "  formatos ou o download pode falhar."),
+    }
+
     def _check_tools(self):
-        problems = []
-        if not downloader.has_ffmpeg():
-            problems.append(
-                "• O ffmpeg não foi encontrado.\n"
-                "  Sem ele, o vídeo e o áudio ficam em ficheiros separados e não é\n"
-                "  possível converter para MP3.\n"
-                "  Instala com:  winget install Gyan.FFmpeg   (e reinicia a app)")
-        if not downloader.has_deno():
-            problems.append(
-                "• O Deno não foi encontrado.\n"
-                "  O YouTube exige um runtime de JavaScript; sem ele podem faltar\n"
-                "  formatos ou o download pode falhar.\n"
-                "  Instala com:  winget install DenoLand.Deno   (e reinicia a app)")
-        if problems:
-            messagebox.showwarning("Falta software", "\n\n".join(problems))
+        """No arranque: se faltar o ffmpeg ou o Deno, oferece-se para os instalar."""
+        missing = downloader.missing_tools()
+        if not missing:
+            return
+        problems = "\n\n".join(self.TOOL_PROBLEMS[name] for name in missing)
+
+        if not downloader.has_winget():
+            # Sem winget não há instalação automática: mostra os comandos.
+            commands = "\n".join("  " + c for c in downloader.install_commands(missing))
+            messagebox.showwarning(
+                "Falta software",
+                f"{problems}\n\nInstala com estes comandos numa janela do PowerShell\n"
+                f"e reinicia a app:\n{commands}")
+            return
+
+        install = messagebox.askyesno(
+            "Falta software",
+            f"{problems}\n\nQueres que a app os instale agora?\n\n"
+            "Abre-se uma janela do Windows que usa o winget. Pode pedir que\n"
+            "aceites os termos ou que dês autorização ao Windows.")
+        if not install:
+            return
+        try:
+            downloader.open_install_window(missing)
+        except OSError as error:
+            messagebox.showerror("Falta software", f"Não foi possível abrir o winget:\n{error}")
+            return
+        messagebox.showinfo(
+            "Falta software",
+            "Quando a janela de instalação terminar, fecha a app e volta a abri-la.\n"
+            "Só assim o Windows lhe mostra os programas novos.")
 
     def _update_ytdlp(self):
         self._set_busy(True)

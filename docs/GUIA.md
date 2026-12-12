@@ -164,8 +164,9 @@ video-music-downloader/
   coisa. Carrega em **Atualizar yt-dlp** e reinicia a app.
 - **«Demasiados pedidos» (erro 429):** o YouTube limitou temporariamente o teu IP. Espera uns
   minutos (às vezes uma hora) e tenta de novo.
-- **Aviso de ffmpeg ou Deno em falta** ao abrir: instala-os com o `winget` (ver
-  [Instalar](../README.md#instalar)) e reinicia a app.
+- **Aviso de ffmpeg ou Deno em falta** ao abrir: carrega em **Sim** e a app abre uma janela que
+  os instala com o `winget` (ou instala-os tu, ver [Instalar](../README.md#instalar)). No fim,
+  reinicia a app.
 - **«Genius indisponível»:** o Genius bloqueou os pedidos ou mudou a página. Usa **Procurar no
   Genius** e **Colar letra**.
 - **O ícone antigo continua a aparecer no Explorador:** o Windows guarda os ícones em cache. Corre

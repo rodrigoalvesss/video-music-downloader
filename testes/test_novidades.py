@@ -226,5 +226,73 @@ class EmbedSubtitles(unittest.TestCase):
         self.assertEqual(os.listdir(folder).count("v.legendas.tmp.mp4"), 0)
 
 
+class InstallTools(unittest.TestCase):
+    """Oferta para instalar o ffmpeg e o Deno (nada é instalado nestes testes)."""
+
+    def missing(self, ffmpeg, deno):
+        with mock.patch.object(downloader, "has_ffmpeg", return_value=ffmpeg), \
+             mock.patch.object(downloader, "has_deno", return_value=deno):
+            return downloader.missing_tools()
+
+    def test_lista_o_que_falta(self):
+        self.assertEqual(self.missing(True, True), [])
+        self.assertEqual(self.missing(False, True), ["ffmpeg"])
+        self.assertEqual(self.missing(True, False), ["Deno"])
+        self.assertEqual(self.missing(False, False), ["ffmpeg", "Deno"])
+
+    def test_comandos_winget(self):
+        self.assertEqual(downloader.install_commands(["ffmpeg", "Deno"]),
+                         ["winget install --id Gyan.FFmpeg -e",
+                          "winget install --id DenoLand.Deno -e"])
+
+    def test_janela_so_instala_o_que_falta(self):
+        with mock.patch.object(downloader.subprocess, "Popen") as popen:
+            downloader.open_install_window(["Deno"])
+        command = popen.call_args.args[0]
+        self.assertTrue(command.startswith("cmd /c "))
+        self.assertIn("winget install --id DenoLand.Deno -e", command)
+        self.assertNotIn("FFmpeg", command)
+        self.assertTrue(command.endswith("pause"))  # a janela espera antes de fechar
+        self.assertEqual(popen.call_args.kwargs["creationflags"],
+                         subprocess.CREATE_NEW_CONSOLE)
+
+
+class CheckToolsDialog(unittest.TestCase):
+    """O aviso do arranque, com as caixas de mensagem substituídas por falsas."""
+
+    def run_check(self, missing, winget=True, answer=True):
+        from app import gui
+        fake_app = mock.Mock(TOOL_PROBLEMS=gui.App.TOOL_PROBLEMS)
+        with mock.patch.object(downloader, "missing_tools", return_value=missing), \
+             mock.patch.object(downloader, "has_winget", return_value=winget), \
+             mock.patch.object(downloader, "open_install_window") as install, \
+             mock.patch.object(gui, "messagebox") as box:
+            box.askyesno.return_value = answer
+            gui.App._check_tools(fake_app)
+        return box, install
+
+    def test_nada_em_falta_nao_mostra_nada(self):
+        box, install = self.run_check([])
+        self.assertFalse(box.method_calls)
+        install.assert_not_called()
+
+    def test_sim_abre_a_instalacao(self):
+        box, install = self.run_check(["ffmpeg", "Deno"], answer=True)
+        install.assert_called_once_with(["ffmpeg", "Deno"])
+        self.assertIn("instale agora", box.askyesno.call_args.args[1])
+        box.showinfo.assert_called_once()  # lembra de reabrir a app
+
+    def test_nao_deixa_como_esta(self):
+        box, install = self.run_check(["Deno"], answer=False)
+        install.assert_not_called()
+        box.showinfo.assert_not_called()
+
+    def test_sem_winget_mostra_os_comandos(self):
+        box, install = self.run_check(["ffmpeg"], winget=False)
+        install.assert_not_called()
+        box.askyesno.assert_not_called()
+        self.assertIn("winget install --id Gyan.FFmpeg -e", box.showwarning.call_args.args[1])
+
+
 if __name__ == "__main__":
     unittest.main()

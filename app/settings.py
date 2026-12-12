@@ -39,7 +39,7 @@ def app_dir():
 
 
 APP_NAME = "Video & Music Downloader"   # nome que se vê (janela, README)
-APP_VERSION = "1.3.0"                    # mudar a cada Release nova no GitHub
+APP_VERSION = "1.3.1"                    # mudar a cada Release nova no GitHub
 GITHUB_REPO = "rodrigoalvesss/video-music-downloader"
 
 

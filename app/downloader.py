@@ -1,0 +1,678 @@
+"""Lógica de download com o yt-dlp (sem nada de interface gráfica).
+
+A interface passa um objeto `ui` com estes métodos, chamados a partir da
+thread de download:
+    ui.status(texto)                -> mensagem de estado curta
+    ui.progress(fração, detalhe)    -> fração entre 0 e 1 (ou None) e texto
+    ui.log(texto)                   -> linha no registo de resultados
+    ui.ask_overwrite(caminhos)      -> True se o utilizador quiser substituir
+    ui.confirm(título, texto)       -> True para continuar (ex.: playlist grande)
+    ui.finished(ok, total, cancelado)
+    ui.file_saved(caminho)              -> vídeo/MP3 criado (para "Mostrar na pasta")
+    ui.transcript_saved(caminho_txt)    -> última transcrição criada
+    ui.lyrics_candidate(dados)          -> música descarregada (para a janela "Letra")
+"""
+
+import collections
+import glob
+import os
+import re
+import shutil
+import subprocess
+import sys
+import threading
+import time
+
+from app import lyrics, transcript
+from app.settings import config_dir
+
+# Qualidades do menu -> altura máxima (None = sem limite, "audio" = MP3).
+QUALITIES = {
+    "Melhor disponível": None,
+    "2160p": 2160,
+    "1440p": 1440,
+    "1080p": 1080,
+    "720p": 720,
+    "480p": 480,
+    "Só áudio (MP3)": "audio",
+}
+AUDIO_QUALITY = "Só áudio (MP3)"  # usada pelo modo "Música (MP3)" da janela
+
+# Ordem de preferência dentro dos formatos permitidos: resolução, depois
+# 60 fps, depois H.264 + AAC em MP4 (o que qualquer leitor do Windows abre).
+FORMAT_SORT = ["res", "fps", "vcodec:h264", "acodec:aac", "ext:mp4:m4a"]
+
+# Pasta onde o botão "Atualizar yt-dlp" instala a versão nova quando a app
+# corre como .exe (o main.py acrescenta-a ao sys.path no arranque).
+UPDATED_LIB_DIR = os.path.join(config_dir(), "yt_dlp_atualizado")
+
+PLAYLIST_CONFIRM_ABOVE = 20  # pede confirmação para playlists com mais vídeos do que isto
+
+
+class Cancelled(Exception):
+    """Lançada pelos hooks quando o utilizador carrega em "Cancelar"."""
+
+
+class FriendlyError(Exception):
+    """Erro cuja mensagem já está em português e pronta a mostrar."""
+
+
+class _SilentLogger:
+    """O yt-dlp escreve na consola; no .exe não há consola, por isso calamo-lo.
+    Os erros a sério chegam-nos na mesma como exceções."""
+
+    def debug(self, msg):
+        pass
+
+    info = warning = error = debug
+
+
+# --------------------------------------------------------------------------
+# Verificações do sistema
+# --------------------------------------------------------------------------
+
+def has_ffmpeg():
+    return shutil.which("ffmpeg") is not None
+
+
+def has_deno():
+    return shutil.which("deno") is not None
+
+
+def ytdlp_version():
+    from yt_dlp.version import __version__
+    return __version__
+
+
+# O yt-dlp demora ~0,5 s a carregar. Para a janela abrir mais depressa, não é
+# importado no arranque: a janela chama preload() numa thread logo a seguir.
+
+def preload():
+    """Carrega o yt-dlp em segundo plano e devolve a versão."""
+    import yt_dlp  # noqa: F401  (só para o carregar)
+    return ytdlp_version()
+
+
+def _youtube_dl(options):
+    from yt_dlp import YoutubeDL  # rápido se o preload() já o carregou
+    return YoutubeDL(options)
+
+
+# --------------------------------------------------------------------------
+# Tradução de erros para português
+# --------------------------------------------------------------------------
+
+def translate_error(exc):
+    """Converte um erro do yt-dlp numa mensagem clara em português."""
+    if isinstance(exc, FriendlyError):
+        return str(exc)
+    msg = str(exc).lower()
+    if "is not a valid url" in msg or "unsupported url" in msg:
+        return "Link inválido ou não suportado. Confirma que copiaste o link completo."
+    if "private video" in msg:
+        return "Este vídeo é privado. Só o dono (ou quem ele autorizar) o pode ver."
+    if "confirm your age" in msg or "age-restricted" in msg:
+        return "Este vídeo tem restrição de idade e exige início de sessão no YouTube."
+    if "not a bot" in msg:
+        return "O YouTube pediu verificação anti-robô. Tenta mais tarde."
+    if "http error 429" in msg or "too many requests" in msg:
+        return "O YouTube recusou temporariamente (demasiados pedidos). Tenta mais tarde."
+    if "requested format is not available" in msg:
+        return "O formato pedido não está disponível. Escolhe outra qualidade."
+    if "ffmpeg" in msg and ("not found" in msg or "not installed" in msg):
+        return "O ffmpeg não foi encontrado. Instala-o (winget install Gyan.FFmpeg) e reinicia a app."
+    if any(s in msg for s in ("getaddrinfo failed", "failed to resolve", "name resolution",
+                              "network is unreachable", "timed out", "connection refused",
+                              "connection reset", "no route to host", "unable to connect")):
+        return ("Não foi possível ligar ao servidor. Verifica a ligação à internet "
+                "e se o link está correto.")
+    if "unavailable" in msg or "not available" in msg or "has been removed" in msg:
+        return "Vídeo indisponível: pode ter sido removido ou estar bloqueado no teu país."
+    # Caso desconhecido: mostra o original, sem o prefixo "ERROR: [youtube] id:".
+    original = re.sub(r"^error:\s*(\[[^\]]+\]\s*[\w-]+:\s*)?", "", str(exc), flags=re.I)
+    return f"Erro inesperado: {original.strip()}"
+
+
+# --------------------------------------------------------------------------
+# Atualização do yt-dlp
+# --------------------------------------------------------------------------
+
+def update_ytdlp():
+    """Atualiza o yt-dlp com o pip. Devolve (sucesso, mensagem)."""
+    if getattr(sys, "frozen", False):
+        # No .exe, sys.executable é o próprio .exe: usamos o Python do PATH e
+        # instalamos numa pasta ao lado do .exe, que tem prioridade no arranque.
+        python = shutil.which("python")
+        if not python:
+            return False, "Para atualizar é preciso ter o Python instalado e no PATH."
+        cmd = [python, "-m", "pip", "install", "-U", "--no-deps",
+               "--target", UPDATED_LIB_DIR, "yt-dlp", "yt-dlp-ejs"]
+    else:
+        cmd = [sys.executable, "-m", "pip", "install", "-U", "yt-dlp[default]"]
+
+    try:
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=600,
+                                creationflags=subprocess.CREATE_NO_WINDOW)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return False, f"Não foi possível executar o pip: {e}"
+
+    if result.returncode != 0:
+        last = (result.stderr or result.stdout).strip().splitlines()[-1:] or ["?"]
+        return False, f"A atualização falhou:\n{last[0]}"
+    if "Successfully installed" in result.stdout:
+        return True, "yt-dlp atualizado. Fecha e volta a abrir a app para usar a versão nova."
+    return True, "Já tens a versão mais recente do yt-dlp."
+
+
+# --------------------------------------------------------------------------
+# Legendas dentro do MP4 (extra "Legendas dentro do vídeo")
+# --------------------------------------------------------------------------
+
+# O MP4 guarda o idioma com 3 letras ("por"); o YouTube e o Whisper usam 2 ("pt").
+LANG3 = {"pt": "por", "en": "eng", "es": "spa", "fr": "fra", "de": "deu", "it": "ita",
+         "nl": "nld", "pl": "pol", "ru": "rus", "uk": "ukr", "ja": "jpn", "ko": "kor",
+         "zh": "zho", "ar": "ara", "hi": "hin", "tr": "tur", "sv": "swe"}
+
+
+def _subtitle_names(video_path):
+    """Nomes das faixas de legendas que o vídeo já tem (precisa do ffprobe)."""
+    try:
+        result = subprocess.run(
+            ["ffprobe", "-v", "error", "-select_streams", "s", "-show_entries",
+             "stream_tags=handler_name", "-of", "csv=p=0", video_path],
+            capture_output=True, text=True, encoding="utf-8", timeout=60,
+            creationflags=subprocess.CREATE_NO_WINDOW)
+        return [line.strip() for line in result.stdout.splitlines()]
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+
+
+def embed_subtitles(video_path, subtitle_path, lang, name):
+    """Acrescenta uma faixa de legendas ao MP4 (sem voltar a codificar o vídeo).
+
+    `name` aparece no menu Legendas do VLC ("Transcrição", "Letra"). Se já houver
+    uma faixa com esse nome, é substituída. Lança RuntimeError se o ffmpeg falhar.
+    """
+    if not video_path.lower().endswith(".mp4"):
+        raise RuntimeError("só funciona com vídeos .mp4")
+    kept = [n for n in _subtitle_names(video_path) if n != name]
+    new_index = len(kept)  # a faixa nova fica a seguir às que ficam
+    temp_path = video_path[:-4] + ".legendas.tmp.mp4"
+    cmd = ["ffmpeg", "-v", "error", "-y", "-i", video_path, "-i", subtitle_path,
+           "-map", "0", "-map", f"-0:s:m:handler_name:{name}", "-map", "1",
+           "-c", "copy", "-c:s", "mov_text",
+           f"-metadata:s:s:{new_index}", f"language={LANG3.get(lang.split('-')[0], 'und')}",
+           f"-metadata:s:s:{new_index}", f"handler_name={name}",
+           temp_path]
+    result = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8",
+                            errors="replace", creationflags=subprocess.CREATE_NO_WINDOW)
+    if result.returncode != 0 or not os.path.exists(temp_path):
+        if os.path.exists(temp_path):
+            os.remove(temp_path)
+        raise RuntimeError((result.stderr.strip().splitlines() or ["ffmpeg falhou"])[-1])
+    os.replace(temp_path, video_path)
+
+
+# --------------------------------------------------------------------------
+# Download
+# --------------------------------------------------------------------------
+
+def is_music(info):
+    """True se o vídeo parece uma música (regras em lyrics.music_reason)."""
+    return lyrics.is_music(info)
+
+
+def _format_selector(height):
+    """Seletor igual ao do teu comando, com a altura máxima escolhida."""
+    if height is None:
+        return "bv*+ba/b"
+    return f"bv*[height<={height}]+ba/b[height<={height}]"
+
+
+class DownloadJob:
+    """Descarrega uma lista de links, um de cada vez. Corre numa thread própria."""
+
+    def __init__(self, urls, folder, quality, transcript_on, only_transcript, language, ui,
+                 lyrics=True, playlist=False, whisper=True, embed=False,
+                 music_mode=False):
+        # Fila de links: a janela pode acrescentar mais durante o download (add_urls).
+        self._pending = collections.deque(dict.fromkeys(urls))
+        self._seen = set(self._pending)
+        self._lock = threading.Lock()
+        self._closed = False
+        # Automáticos, decididos vídeo a vídeo (ver is_music):
+        self.lyrics = lyrics    # músicas: janela "Letra" no fim
+        self.whisper = whisper  # outros vídeos sem legendas: transcrição no PC
+        self.playlist = playlist  # True = "Playlist inteira"; False = "Só este vídeo"
+        self.embed = embed      # extra "Legendas dentro do vídeo"
+        self.music_mode = music_mode  # modo "Música (MP3)": todos os links são músicas
+        self._current_media = None  # vídeo/MP3 do link atual (para as legendas no MP4)
+        self.folder = folder
+        self.quality = QUALITIES[quality]
+        self.want_video = not only_transcript
+        self.want_transcript = transcript_on or only_transcript
+        self.language = language
+        self.ui = ui
+        self._cancel = threading.Event()
+        self._current_base = None  # para limpar ficheiros parciais ao cancelar
+        self._phase = "info"       # "info", "video" ou "transcript" (para o texto do progresso)
+
+    # ----- controlo -----
+
+    def start(self):
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def cancel(self):
+        self._cancel.set()
+
+    def add_urls(self, urls):
+        """Acrescenta links à fila (usam as opções deste download). Devolve quantos
+        eram novos, ou None se o download já acabou (é preciso começar outro)."""
+        with self._lock:
+            if self._closed:
+                return None
+            new = [u for u in dict.fromkeys(urls) if u not in self._seen]
+            self._seen.update(new)
+            self._pending.extend(new)
+        return len(new)
+
+    # ----- opções do yt-dlp -----
+
+    def _base_options(self):
+        audio_only = self.quality == "audio"
+        return {
+            "logger": _SilentLogger(),
+            "quiet": True,
+            "noprogress": True,
+            "noplaylist": True,  # num link "vídeo + playlist", só o vídeo
+            "outtmpl": os.path.join(self.folder, "%(title)s.%(ext)s"),
+            "format": "ba/b" if audio_only else _format_selector(self.quality),
+            "format_sort": [] if audio_only else FORMAT_SORT,
+            "merge_output_format": "mp4",
+            "progress_hooks": [self._progress_hook],
+            "postprocessor_hooks": [self._postprocessor_hook],
+        }
+
+    def _video_options(self, overwrite):
+        opts = self._base_options()
+        opts["overwrites"] = overwrite
+        if self.quality == "audio":
+            opts["postprocessors"] = [{
+                "key": "FFmpegExtractAudio",
+                "preferredcodec": "mp3",
+                "preferredquality": "192",
+            }]
+            if self.lyrics:
+                # Título, artista e capa dentro do MP3.
+                opts["writethumbnail"] = True
+                opts["postprocessors"] += [
+                    {"key": "FFmpegMetadata", "add_metadata": True},
+                    {"key": "EmbedThumbnail"},
+                ]
+        return opts
+
+    def _transcript_options(self, track, overwrite):
+        opts = self._base_options()
+        opts.update({
+            "skip_download": True,
+            "ignore_no_formats_error": True,
+            "overwrites": overwrite,
+            # Pede só a faixa escolhida: manual OU automática.
+            "writesubtitles": not track["auto"],
+            "writeautomaticsub": track["auto"],
+            "subtitleslangs": [re.escape(track["key"])],
+            "subtitlesformat": "srt/vtt/best",
+        })
+        if has_ffmpeg():  # converte vtt -> srt quando o YouTube não dá srt
+            opts["postprocessors"] = [{"key": "FFmpegSubtitlesConvertor",
+                                       "format": "srt", "when": "before_dl"}]
+        return opts
+
+    # ----- hooks (chamados pelo yt-dlp durante o download) -----
+
+    def _progress_hook(self, d):
+        if self._cancel.is_set():
+            raise Cancelled()
+        info = d.get("info_dict") or {}
+        if d["status"] == "finished":
+            # O áudio é a última parte a descarregar; a seguir o ffmpeg junta tudo.
+            if self._phase == "video" and info.get("vcodec") == "none" and self.quality != "audio":
+                self.ui.status("A juntar vídeo e áudio…")
+            return
+        if d["status"] != "downloading":
+            return
+        total = d.get("total_bytes") or d.get("total_bytes_estimate")
+        fraction = d["downloaded_bytes"] / total if total else None
+        if self._phase == "transcript":
+            kind = "legendas"
+        elif info.get("vcodec") == "none":
+            kind = "áudio"
+        else:
+            kind = "vídeo"
+        self.ui.progress(fraction, {"kind": kind, "speed": d.get("speed"),
+                                    "eta": d.get("eta")})
+
+    def _postprocessor_hook(self, d):
+        if self._cancel.is_set():
+            raise Cancelled()
+        if d["status"] == "started":
+            names = {"ExtractAudio": "A converter para MP3…",
+                     "SubtitlesConvertor": "A converter legendas para .srt…"}
+            text = names.get(d.get("postprocessor"))
+            if text:
+                self.ui.status(text)
+
+    # ----- trabalho principal -----
+
+    def _expand_playlist(self, url):
+        """Modo "Playlist inteira": devolve a lista dos vídeos da playlist, [] se o
+        utilizador desistir, ou None se o link não for uma playlist."""
+        self.ui.status("A ler a playlist…")
+        try:
+            probe = self._base_options()
+            probe["extract_flat"] = "in_playlist"  # só a lista, sem abrir cada vídeo
+            with _youtube_dl(probe) as ydl:
+                info = ydl.extract_info(url, download=False)
+        except Exception:
+            return None  # o erro aparece depois, ao tratar o link
+        if info.get("_type") != "playlist":
+            return None
+        videos = [e.get("url") or e.get("webpage_url") for e in info.get("entries") or [] if e]
+        videos = [v for v in videos if v]
+        self.ui.log(f"Playlist «{info.get('title', url)}»: {len(videos)} vídeo(s).")
+        if len(videos) > PLAYLIST_CONFIRM_ABOVE and not self.ui.confirm(
+                "Playlist grande",
+                f"A playlist «{info.get('title', '')}» tem {len(videos)} vídeos.\n"
+                "Descarregar todos?"):
+            self.ui.log("Playlist não descarregada.")
+            return []
+        return videos
+
+    def _next_url(self):
+        with self._lock:
+            if self._pending:
+                return self._pending.popleft()
+            self._closed = True  # a partir daqui add_urls recusa (evita links perdidos)
+            return None
+
+    def _run(self):
+        ok = done = 0
+        cancelled = False
+        while True:
+            if self._cancel.is_set():
+                with self._lock:
+                    self._closed = True
+                cancelled = True
+                break
+            url = self._next_url()
+            if url is None:  # fila vazia
+                break
+            if self.playlist and re.search(r"[?&]list=|/playlist", url):
+                videos = self._expand_playlist(url)
+                if videos is not None:  # era mesmo uma playlist: os vídeos vão para a frente
+                    with self._lock:
+                        new = [v for v in dict.fromkeys(videos) if v not in self._seen]
+                        self._seen.update(new)
+                        self._pending.extendleft(reversed(new))
+                    continue
+            done += 1
+            total = done + len(self._pending)
+            prefix = f"[{done}/{total}] " if total > 1 else ""
+            try:
+                if self._process(url, prefix):
+                    ok += 1
+            except Cancelled:
+                self._remove_partial_files()
+                self.ui.log(f"{prefix}Cancelado.")
+                cancelled = True
+                break
+            except Exception as e:  # mostra o erro e passa ao link seguinte
+                self.ui.log(f"{prefix}✗ {url}\n    {translate_error(e)}")
+        with self._lock:
+            self._closed = True
+        self.ui.finished(ok, done, cancelled)
+
+    def _process(self, url, prefix):
+        """Trata um link. Devolve True se descarregou alguma coisa."""
+        if not re.match(r"https?://", url, re.I):
+            raise FriendlyError("Link inválido: tem de começar por http:// ou https://")
+        if self.want_video and self.quality == "audio" and not has_ffmpeg():
+            raise FriendlyError("A conversão para MP3 precisa do ffmpeg, que não foi encontrado.")
+
+        self._phase = "info"
+        self.ui.status(f"{prefix}A obter informação do vídeo…")
+        self.ui.progress(None, None)
+        probe = self._base_options()
+        probe["extract_flat"] = "in_playlist"  # numa playlist, não abre cada vídeo
+        # "Só este vídeo": num link watch?v=...&list=..., fica só com o vídeo.
+        probe["noplaylist"] = True
+        with _youtube_dl(probe) as ydl:
+            info = ydl.extract_info(url, download=False)
+            if info.get("_type") == "playlist":
+                raise FriendlyError("Isto é um link de playlist. Escolhe «Playlist inteira» "
+                                    "para a descarregar.")
+            base = os.path.splitext(ydl.prepare_filename(info))[0]
+        self._current_base = base
+        title = info.get("title", url)
+
+        # Caminhos finais que vamos criar.
+        media = None
+        if self.want_video:
+            ext = "mp3" if self.quality == "audio" else info.get("ext", "mp4")
+            media = f"{base}.{ext}"
+        self._current_media = media
+        reason = "modo Música" if self.music_mode else lyrics.music_reason(info)
+        music = reason is not None
+        if music and self.lyrics:
+            self.ui.log(f"{prefix}🎵 Música detetada ({reason}): «{title}»")
+
+        track = None
+        use_whisper = False  # transcrever no PC (vídeo sem legendas no YouTube)
+        if self.want_transcript:
+            track = transcript.choose_track(info, self.language)
+            langs = transcript.available_languages(info)
+            if not track and langs:
+                self.ui.log(f"{prefix}⚠ «{title}» não tem legendas em «{self.language}». "
+                            f"Idiomas disponíveis: {', '.join(langs)}.")
+            elif not track and music:
+                # Nas músicas, a letra é muito melhor do que transcrever o canto.
+                if self.want_video:
+                    note = "a letra é procurada no fim (janela Letra)."
+                else:
+                    note = ("em «Só transcrição» não há janela Letra; usa «Vídeo» ou "
+                            "«Vídeo + transcrição» para procurar a letra.")
+                self.ui.log(f"{prefix}Sem legendas no YouTube. Como é uma música, {note}")
+            elif not track and self.whisper:
+                use_whisper = True
+                self.ui.log(f"{prefix}«{title}» não tem legendas no YouTube: "
+                            "vai ser transcrito no PC.")
+            elif not track:
+                self.ui.log(f"{prefix}⚠ «{title}» não tem legendas no YouTube (nem automáticas). "
+                            "Para o transcrever no PC, instala o faster-whisper.")
+
+        transcript_files = [f"{base}.{track['key']}.srt", f"{base}.{track['key']}.txt"] if track else []
+        targets = ([media] if media else []) + transcript_files
+        if not targets and not use_whisper:
+            return False
+
+        do_video = self.want_video
+        overwrite = False
+        existing = [p for p in targets if os.path.exists(p)]
+        if self.playlist:
+            # "Playlist inteira": salta o que já está na pasta, sem perguntar
+            # (útil para voltar a descarregar a mesma playlist só com os vídeos novos).
+            if media in existing:
+                do_video = False
+            if transcript_files and all(p in existing for p in transcript_files):
+                track = None
+            if use_whisper and glob.glob(glob.escape(base) + ".*.txt"):
+                use_whisper = False  # já foi transcrito antes
+            if not do_video and not track and not use_whisper:
+                self.ui.log(f"{prefix}Saltado (já existe): «{title}»")
+                return False
+        elif existing:
+            if not self.ui.ask_overwrite(existing):
+                self.ui.log(f"{prefix}Ignorado (já existia): «{title}»")
+                return False
+            overwrite = True
+
+        if do_video:
+            self._phase = "video"
+            self.ui.status(f"{prefix}A descarregar «{title}»…")
+            with _youtube_dl(self._video_options(overwrite)) as ydl:
+                ydl.process_ie_result(info, download=True)
+            self.ui.log(f"{prefix}✓ {os.path.basename(media)}")
+            self.ui.file_saved(media)
+            if self.lyrics and music:
+                # Dados para a janela "Letra", que abre no fim de todos os downloads.
+                keys = ("title", "artist", "artists", "track", "categories", "uploader",
+                        "channel", "description", "duration")
+                self.ui.lyrics_candidate({
+                    "info": {k: info.get(k) for k in keys},
+                    "media_path": media,
+                    "is_mp3": self.quality == "audio",
+                    "embed": self.embed,
+                })
+
+        transcript_ok = False
+        if track:
+            transcript_ok = self._download_transcript(info, track, base, overwrite, prefix)
+        elif use_whisper:
+            transcript_ok = self._transcribe_locally(info, base, prefix)
+        return do_video or transcript_ok
+
+    # ----- extras: legendas dentro do MP4 e transcrição no PC -----
+
+    def _embed(self, subtitle_path, lang, name, prefix):
+        """Extra "Legendas dentro do vídeo": põe a faixa no MP4 deste link."""
+        media = self._current_media
+        if not (self.embed and media and os.path.exists(media)):
+            return
+        if not media.lower().endswith(".mp4"):
+            self.ui.log(f"{prefix}    (as legendas só vão para dentro de vídeos .mp4)")
+            return
+        if not has_ffmpeg():
+            self.ui.log(f"{prefix}⚠ Para pôr as legendas dentro do vídeo é preciso o ffmpeg.")
+            return
+        self.ui.status(f"{prefix}A pôr as legendas dentro do vídeo…")
+        try:
+            embed_subtitles(media, subtitle_path, lang, name)
+            self.ui.log(f"{prefix}✓ Legendas dentro do vídeo (faixa «{name}»)")
+        except Exception as e:
+            self.ui.log(f"{prefix}⚠ Não foi possível pôr as legendas dentro do vídeo: {e}")
+
+    def _audio_for_whisper(self, info, base):
+        """Ficheiro de áudio/vídeo para o Whisper ouvir. Devolve (caminho, temporário?)."""
+        if self._current_media and os.path.exists(self._current_media):
+            return self._current_media, False
+        # "Só transcrição": descarrega só o áudio, para uma pasta temporária.
+        self._phase = "video"
+        opts = self._base_options()
+        opts.update({"format": "ba/b", "format_sort": [], "overwrites": True,
+                     "outtmpl": base + ".audio_tmp.%(ext)s"})
+        with _youtube_dl(opts) as ydl:
+            ydl.process_ie_result(info, download=True)
+        found = glob.glob(glob.escape(base) + ".audio_tmp.*")
+        if not found:
+            raise FriendlyError("Não foi possível descarregar o áudio para transcrever.")
+        return found[0], True
+
+    def _transcribe_locally(self, info, base, prefix):
+        """Transcreve no PC com o faster-whisper. Devolve True se correu bem."""
+        from app import transcricao_local as local
+        if not local.is_available():
+            self.ui.log(f"{prefix}⚠ A transcrição no PC precisa do faster-whisper "
+                        "(python -m pip install faster-whisper).")
+            return False
+        if not local.model_is_downloaded() and not self.ui.confirm(
+                "Modelo de voz",
+                "Para transcrever no PC é preciso descarregar o modelo de voz da Hugging Face "
+                f"(cerca de {local.MODEL_SIZE_MB} MB, só desta vez).\n\nDescarregar agora?"):
+            self.ui.log(f"{prefix}Transcrição no PC ignorada (sem modelo de voz).")
+            return False
+
+        self.ui.status(f"{prefix}A preparar o áudio…")
+        audio, is_temp = self._audio_for_whisper(info, base)
+        temp_srt = base + ".whisper.tmp.srt"
+        lang = None if self.language == transcript.AUTO else self.language.split("-")[0]
+        self._phase = "local"
+        self.ui.status(f"{prefix}A carregar o modelo de voz…")
+        self.ui.progress(None, None)
+        start = time.time()
+
+        def on_progress(fraction):
+            elapsed = time.time() - start
+            eta = elapsed * (1 - fraction) / fraction if fraction > 0.02 else None
+            self.ui.status(f"{prefix}A transcrever no PC (pode demorar uns minutos)…")
+            self.ui.progress(fraction, {"kind": "transcrição no PC", "speed": None, "eta": eta})
+
+        try:
+            music = is_music(info)
+            detected = local.transcribe(audio, temp_srt, lang, on_progress, self._cancel.is_set,
+                                        music=music)
+        except InterruptedError:
+            raise Cancelled()
+        except Exception as e:
+            self.ui.log(f"{prefix}⚠ A transcrição no PC falhou: {e}")
+            return False
+        finally:
+            if is_temp and os.path.exists(audio):
+                os.remove(audio)
+            if self._cancel.is_set() and os.path.exists(temp_srt):
+                os.remove(temp_srt)
+
+        srt_path, txt_path = f"{base}.{detected}.srt", f"{base}.{detected}.txt"
+        os.replace(temp_srt, srt_path)
+        transcript.write_text_file(srt_path, txt_path)
+        self.ui.transcript_saved(txt_path)
+        minutes = (time.time() - start) / 60
+        self.ui.log(f"{prefix}✓ Transcrição: feita no PC ({detected}, {minutes:.1f} min)")
+        self.ui.log("    Nota: é automática, pode ter erros.")
+        self._embed(srt_path, detected, "Transcrição", prefix)
+        return True
+
+    def _download_transcript(self, info, track, base, overwrite, prefix):
+        """Descarrega a legenda (.srt) e cria o .txt limpo ao lado.
+        Devolve True se correu bem."""
+        self._phase = "transcript"
+        self.ui.status(f"{prefix}A descarregar transcrição ({track['label']})…")
+        try:
+            with _youtube_dl(self._transcript_options(track, overwrite)) as ydl:
+                ydl.process_ie_result(info, download=True)
+        except Cancelled:
+            raise
+        except Exception as e:
+            # Uma falha na transcrição não estraga o vídeo já descarregado.
+            self.ui.log(f"{prefix}⚠ Transcrição falhou: {translate_error(e)}")
+            return False
+
+        key = track["key"]
+        srt_path, vtt_path = f"{base}.{key}.srt", f"{base}.{key}.vtt"
+        sub_path = srt_path if os.path.exists(srt_path) else vtt_path
+        if not os.path.exists(sub_path):
+            self.ui.log(f"{prefix}⚠ Não foi possível obter as legendas.")
+            return False
+        transcript.write_text_file(sub_path, f"{base}.{key}.txt")
+        self.ui.transcript_saved(f"{base}.{key}.txt")
+
+        note = " (sem ffmpeg ficou em .vtt)" if sub_path == vtt_path else ""
+        self.ui.log(f"{prefix}✓ Transcrição: {track['label']}{note}")
+        if track["auto"]:
+            self.ui.log("    Nota: é automática, pode ter erros.")
+        lang = key[:-len("-orig")] if key.endswith("-orig") else key
+        self._embed(sub_path, lang, "Transcrição", prefix)
+        return True
+
+    def _remove_partial_files(self):
+        """Apaga os restos de um download cancelado (.part, .ytdl, .fNNN)."""
+        if not self._current_base:
+            return
+        base = glob.escape(self._current_base)
+        patterns = [base + "*.part", base + "*.ytdl", base + ".f[0-9]*.*", base + "*.temp.*",
+                    base + ".audio_tmp.*", base + ".whisper.tmp.srt", base + ".legendas.tmp.mp4"]
+        for pattern in patterns:
+            for path in glob.glob(pattern):
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass

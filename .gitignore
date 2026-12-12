@@ -1,0 +1,25 @@
+# App gerada pelo construir.py (grande; vai para as Releases, não para o código)
+dist/
+build/
+*.spec
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Ficheiros pessoais que possam aparecer na pasta (a app guarda-os em %APPDATA%)
+settings.json
+glossario.json
+autoteste.log
+*.mp4
+*.mp3
+*.srt
+*.lrc
+
+# Sistema e editores
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/

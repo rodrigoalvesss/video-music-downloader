@@ -1,0 +1,12 @@
+# yt-dlp com os extras recomendados (inclui yt-dlp-ejs, necessário para o YouTube,
+# e mutagen, usado para escrever a letra nas etiquetas do MP3)
+yt-dlp[default]
+customtkinter
+# Extra "Revisão da transcrição"
+rapidfuzz   # glossário com correspondência aproximada
+anthropic   # revisão opcional com IA
+keyring     # guarda a chave da API no Gestor de Credenciais do Windows
+# Extra "Transcrever sem legendas (no PC)"
+faster-whisper   # reconhecimento de voz no PC (o modelo ~460 MB descarrega-se à parte)
+# só para gerar o .exe
+pyinstaller

@@ -130,15 +130,28 @@ class Tooltip:
         colors = ThemeManager.theme.get("App", {}).get("tooltip", {})
         dark = ctk.get_appearance_mode() == "Dark"
         pick = lambda c, default: (c[1] if dark else c[0]) if isinstance(c, list) else (c or default)
-        x = self.widget.winfo_pointerx() + 12
-        y = self.widget.winfo_pointery() + 18
+        # O tkinter simples não acompanha a ampliação do ecrã (ex.: 200 %), por isso a letra
+        # e as margens são multiplicadas pela escala da janela, como no resto da app.
+        scale = ctk.ScalingTracker.get_widget_scaling(self.widget)
+        font = (ctk.CTkFont().cget("family"), -round(12 * scale))  # negativo = em píxeis
         self._tip = tk.Toplevel(self.widget)
+        self._tip.withdraw()                 # escondida até saber onde a pôr
         self._tip.wm_overrideredirect(True)  # sem barra de título
-        self._tip.wm_geometry(f"+{x}+{y}")
-        tk.Label(self._tip, text=self.text, justify="left", padx=8, pady=4,
+        tk.Label(self._tip, text=self.text, justify="left",
+                 padx=round(8 * scale), pady=round(5 * scale),
                  bg=pick(colors.get("fg_color"), "#333333"),
                  fg=pick(colors.get("text_color"), "#FFFFFF"),
-                 font=("Segoe UI", 9)).pack()
+                 font=font).pack()
+        # Junto ao rato, mas sem sair do ecrã (à direita ou em baixo).
+        self._tip.update_idletasks()
+        width, height = self._tip.winfo_reqwidth(), self._tip.winfo_reqheight()
+        x = self.widget.winfo_pointerx() + round(12 * scale)
+        y = self.widget.winfo_pointery() + round(18 * scale)
+        x = max(0, min(x, self._tip.winfo_screenwidth() - width - 4))
+        if y + height > self._tip.winfo_screenheight():
+            y = self.widget.winfo_pointery() - height - 4
+        self._tip.wm_geometry(f"+{x}+{y}")
+        self._tip.deiconify()
 
     def _hide(self, _event=None):
         if self._job:

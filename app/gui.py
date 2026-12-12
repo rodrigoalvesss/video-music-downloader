@@ -402,7 +402,8 @@ class App(ctk.CTk):
         ctk.CTkLabel(grid, text=auto_text, text_color=style.muted(), anchor="w",
                      justify="left").grid(row=3, column=1, sticky="w", pady=(8, 0))
 
-        # Botão principal (o único com a cor de destaque) e Cancelar
+        # Botão principal (o único com a cor de destaque) e Cancelar, que só aparece
+        # quando há alguma coisa para cancelar (ver _show_cancel)
         actions = ctk.CTkFrame(self, **plain)
         actions.grid(row=3, column=0, sticky="ew", padx=P, pady=(G, 0))
         actions.grid_columnconfigure(0, weight=1)
@@ -410,8 +411,7 @@ class App(ctk.CTk):
                                                  command=self._start_download)
         self.download_btn.grid(row=0, column=0, sticky="ew")
         self.cancel_btn = style.danger_button(actions, text="Cancelar", width=130,
-                                              state="disabled", command=self._cancel_download)
-        self.cancel_btn.grid(row=0, column=1, padx=(10, 0))
+                                              command=self._cancel_download)
 
         # Progresso e, por baixo, uma linha: estado à esquerda, detalhes à direita
         self.progress = ctk.CTkProgressBar(self, height=6)
@@ -434,6 +434,10 @@ class App(ctk.CTk):
         self.log_box = ctk.CTkTextbox(self, state="disabled")
         self.log_box.configure(height=_text_height(self.log_box, LOG_LINES))
         self.log_box.grid(row=6, column=0, sticky="nsew", padx=P, pady=(6, 0))
+        # Frase discreta enquanto o registo está vazio (some com a primeira linha).
+        self.log_hint = ctk.CTkLabel(self.log_box, text="O que for descarregado aparece aqui.",
+                                     text_color=style.muted(), anchor="w")
+        self._show_log_hint(True)
 
         # Rodapé
         footer = ctk.CTkFrame(self, **plain)
@@ -564,7 +568,7 @@ class App(ctk.CTk):
         self._update_cancel = threading.Event()
         self.download_btn.configure(state="disabled")
         self.update_btn.configure(state="disabled")
-        self.cancel_btn.configure(state="normal")
+        self._show_cancel(True)
         self._set_progress(0)
         self.status_label.configure(text=f"A descarregar a versão {release['version']}…")
 
@@ -926,7 +930,16 @@ class App(ctk.CTk):
         else:
             self.download_btn.configure(state="disabled" if busy else "normal", text="Descarregar")
         self.update_btn.configure(state="disabled" if busy else "normal")
-        self.cancel_btn.configure(state="normal" if busy else "disabled")
+        self._show_cancel(busy)
+
+    def _show_cancel(self, visible):
+        """«Cancelar» só se vê quando há algo para cancelar; sem ele, «Descarregar»
+        ocupa a largura toda (um botão desligado e vermelho parecia um erro)."""
+        if visible:
+            self.cancel_btn.configure(state="normal")
+            self.cancel_btn.grid(row=0, column=1, padx=(10, 0))
+        else:
+            self.cancel_btn.grid_remove()
 
     # ----- mensagens vindas da thread de download -----
 
@@ -1014,7 +1027,14 @@ class App(ctk.CTk):
                     LyricsWindow(self, self.lyrics_items)
                     self.lyrics_items = []
 
+    def _show_log_hint(self, visible):
+        if visible:  # no canto de cima, onde começaria o texto
+            self.log_hint.place(x=10, y=6)
+        else:
+            self.log_hint.place_forget()
+
     def _append_log(self, text):
+        self._show_log_hint(False)
         self.log_box.configure(state="normal")
         self.log_box.insert("end", text + "\n")
         self.log_box.see("end")
@@ -1024,6 +1044,7 @@ class App(ctk.CTk):
         self.log_box.configure(state="normal")
         self.log_box.delete("1.0", "end")
         self.log_box.configure(state="disabled")
+        self._show_log_hint(True)
 
     # ----- arranque, atualização e fecho -----
 
@@ -1072,7 +1093,7 @@ class App(ctk.CTk):
 
     def _update_ytdlp(self):
         self._set_busy(True)
-        self.cancel_btn.configure(state="disabled")
+        self._show_cancel(False)  # a atualização do yt-dlp não se pode cancelar
         self.status_label.configure(text="A atualizar o yt-dlp… (pode demorar um minuto)")
 
         def work():  # corre numa thread; o resultado volta pela fila

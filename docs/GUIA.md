@@ -6,7 +6,8 @@ Os detalhes que não cabem no [README](../README.md): o que a app faz sozinha, o
 
 - **Mostrar na pasta:** aparece no fim de cada download e abre o Explorador com o ficheiro
   selecionado. Se estiveres noutra janela, o ícone da app pisca na barra de tarefas.
-- **Fila:** durante um download, o botão principal passa a **Adicionar à fila**.
+- **Fila:** durante um download, o botão principal passa a **Adicionar à fila** e aparece o
+  botão **Cancelar** (fora dos downloads não se vê).
 - **Playlists:** em «Playlist inteira», o que já existe na pasta é saltado. Voltar a descarregar
   a mesma playlist só traz os vídeos novos.
 - **Mais opções:** a pasta de destino, o excerto e os extras.
@@ -43,8 +44,8 @@ e os vídeos descarregam-se inteiros.
   ffmpeg.
 - Com excerto não abre a janela Letra nem se põem legendas dentro do vídeo (os tempos não batiam
   certo). As transcrições são do vídeo inteiro.
-- O excerto não fica guardado: apaga-se ao fechar a app. Enquanto estiver preenchido, aparece no
-  título de «Mais opções».
+- O excerto não fica guardado: volta ao vídeo inteiro quando mudas de link e ao fechar a app.
+  Enquanto estiver preenchido, aparece no título de «Mais opções».
 
 ### Histórico
 

@@ -14,12 +14,15 @@ Feita em Python, com o [yt-dlp](https://github.com/yt-dlp/yt-dlp) e o
   as músicas sozinha e procura a letra no fim.
 - **Transcrição no teu PC** para vídeos sem legendas, com o faster-whisper (sem internet nem custos).
 - **Playlists**, **fila** de links e **legendas dentro do MP4**.
+- **Excertos:** escolhe só um pedaço do vídeo numa barra com a duração.
+- **Histórico** dos downloads e **versões novas** instaladas dentro da app.
 
 ## Instalar
 
 **App pronta:** em [**Releases**](../../releases), descarrega o `VideoMusicDownloader-windows.zip`,
 extrai-o e abre `VideoMusicDownloader.exe`. Se o Windows mostrar «O Windows protegeu o seu PC»,
-carrega em **Mais informações → Executar mesmo assim**.
+carrega em **Mais informações → Executar mesmo assim**. A partir da 1.3.0, as versões seguintes
+instalam-se dentro da app (clica em «Versão nova disponível», no rodapé).
 
 **A partir do código** (Python 3.12 ou mais recente):
 
